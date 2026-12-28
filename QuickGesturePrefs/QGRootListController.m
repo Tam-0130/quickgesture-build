@@ -65,6 +65,21 @@
     [s addObject:[self sliderSpec:@"角落触发高度（pt）" key:@"cornerZoneHeight" min:20 max:300 def:50 segmented:NO]];
     [s addObject:[self sliderSpec:@"角落触发宽度（每侧 %）" key:@"cornerZoneSide" min:5 max:50 def:25 segmented:NO]];
 
+    // v0.3.35: visual debug overlay for the configured corner zones
+    PSSpecifier *dbg = [PSSpecifier preferenceSpecifierNamed:@"显示角落区域（调试）"
+                                                      target:self
+                                                         set:NULL
+                                                         get:NULL
+                                                      detail:nil
+                                                        cell:PSSwitchCell
+                                                        edit:Nil];
+    [dbg setProperty:@"debugZone" forKey:@"key"];
+    [dbg setProperty:@NO forKey:@"default"];
+    [dbg setProperty:@"区域可视化" forKey:@"infoTitle"];
+    [dbg setProperty:@"开启后在屏幕上以红色半透明高亮显示左右角落触发区域，并以黄线标出各分段阈值百分比，方便调整区域大小。仅用于调试，不影响触摸。" forKey:@"infoMessage"];
+    [dbg setProperty:[QGSwitchInfoCell class] forKey:@"cellClass"];
+    [s addObject:dbg];
+
     PSSpecifier *iconGGroup = [PSSpecifier groupSpecifierWithName:@"主屏图标手势"];
     [iconGGroup setProperty:@YES forKey:@"qgGroup"];
     [iconGGroup setProperty:@"在主屏幕上对 App 图标上滑触发该 App 的动作，每个 App 独立配置。" forKey:@"footerText"];

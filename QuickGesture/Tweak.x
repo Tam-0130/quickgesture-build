@@ -201,9 +201,13 @@ static id QGMainSpringboardScene(void) {
 static void QGPrewarmIcons(NSDictionary *root); // defined after QGExecutor
 static void QGScanLaunchAPIs(void); // defined after QGExecutor
 
+static void QGZoneDebugRefresh(void); // defined near %ctor (v0.3.35)
 static void QGConfigReloaded(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
     QGProbe("darwin prefschanged received");
-    dispatch_async(dispatch_get_main_queue(), ^{ [[QGConfig shared] reload]; });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[QGConfig shared] reload];
+        QGZoneDebugRefresh();
+    });
 }
 
 - (instancetype)init {
@@ -1719,6 +1723,47 @@ static BOOL QGControlCenterVisible(void) {
 // SBMainSwitcherWindow unhidden (probe-dumped) — multitask gating dropped
 // (user: 先不做了)
 
+#pragma mark - Corner zone (v0.3.35)
+
+static void QGCornerZoneParams(CGSize size, CGFloat *outH, CGFloat *outPct) {
+    NSDictionary *root = [QGConfig shared].root;
+    CGFloat h = [root[@"cornerZoneHeight"] doubleValue];
+    if (h < 20 || h > 300) h = 50;
+    CGFloat pct = [root[@"cornerZoneSide"] doubleValue];
+    if (pct < 5 || pct > 50) pct = 25;
+    if (outH) *outH = h;
+    if (outPct) *outPct = pct;
+}
+
+static NSString *QGCornerKeyInRect(CGPoint p, CGSize size) {
+    if (size.width < 100) return nil;
+    CGFloat h = 0, pct = 0;
+    QGCornerZoneParams(size, &h, &pct);
+    if (p.y <= size.height - h) return nil;
+    if (p.x < size.width * pct / 100.0) return @"cornerLeft";
+    if (p.x > size.width * (100.0 - pct) / 100.0) return @"cornerRight";
+    return nil;
+}
+
+// v0.3.35: block the system home/switcher gesture for ANY touch starting in a
+// configured corner zone, even if our own tracking later aborts it (arc swipe).
+static BOOL QGSystemGestureBlockedInZone(CGPoint location) {
+    if (![QGConfig shared].masterEnabled) return NO;
+    if (QGUIsLocked() || QGControlCenterVisible()) return NO;
+    NSString *key = QGCornerKeyInRect(location, [UIScreen mainScreen].bounds.size);
+    if (!key) return NO;
+    if (![[QGConfig shared] gestureEnabledForKey:key]) return NO;
+    return [[QGConfig shared] actionsForKey:key].count > 0;
+}
+
+// v0.3.35: human thumbs arc — left hand arcs left, right hand arcs right.
+// Give the natural direction a much wider horizontal tolerance.
+static CGFloat QGCornerAllowedDX(NSString *key, CGFloat startX, CGFloat curX, CGFloat maxUp) {
+    BOOL natural = ([key isEqualToString:@"cornerLeft"] && curX < startX) ||
+                   ([key isEqualToString:@"cornerRight"] && curX > startX);
+    return maxUp * (natural ? 1.6 : 1.0) + (natural ? 50.0 : 30.0);
+}
+
 #pragma mark - Dispatch
 
 static void QGHaptic(void) {
@@ -1962,21 +2007,15 @@ static void QGTrackCornerTouches(UIEvent *event) {
         CGFloat W = w.bounds.size.width, H = w.bounds.size.height;
         if (W < 100) continue;
         CGPoint p = [t locationInView:w];
-        // v0.0.94: corner zone is user-configurable — height in pt from the
-        // bottom edge, side width as % of screen width per side
-        NSDictionary *cfgRoot = [QGConfig shared].root;
-        CGFloat zoneH = [cfgRoot[@"cornerZoneHeight"] doubleValue];
-        if (zoneH < 20 || zoneH > 300) zoneH = 50;
-        CGFloat zoneWPct = [cfgRoot[@"cornerZoneSide"] doubleValue];
-        if (zoneWPct < 5 || zoneWPct > 50) zoneWPct = 25;
-        BOOL left = p.x < W * zoneWPct / 100.0, right = p.x > W * (100.0 - zoneWPct) / 100.0, bottom = p.y > H - zoneH;
-        NSString *key = left ? @"cornerLeft" : (right ? @"cornerRight" : nil);
+        // v0.3.35: shared zone helper (same geometry used by the system-gesture
+        // block and the debug overlay), plus natural arc tolerance
+        NSString *key = QGCornerKeyInRect(p, CGSizeMake(W, H));
         if (t.phase == UITouchPhaseBegan) {
             // v0.0.91: touches on NC / app-switcher / control-center surfaces
             // arrive in their own window — never track corners there, and
             // never on the lock screen (user: 不要触发, not just defer)
             if (QGOverlayTouchWindow(w) || QGUIsLocked() || QGControlCenterVisible()) continue;
-            if (key && bottom && [QGConfig shared].masterEnabled) { // v0.3.13 master switch
+            if (key && [QGConfig shared].masterEnabled) { // v0.3.13 master switch
                 QGCornerTouches[tk] = @{@"key": key, @"x": @(p.x), @"y": @(p.y), @"max": @0.0};
                 QGProbe("corner began %s start=%.0f,%.0f win=%s", key.UTF8String, p.x, p.y, class_getName(w.class));
                 // v0.3.34: disarm the home-edge recognizer immediately so the
@@ -1986,39 +2025,40 @@ static void QGTrackCornerTouches(UIEvent *event) {
         } else if (t.phase == UITouchPhaseMoved) {
             NSDictionary *st = QGCornerTouches[tk];
             if (!st) continue;
+            NSString *k = st[@"key"];
+            CGFloat startX = [st[@"x"] doubleValue];
             CGFloat up = [st[@"y"] doubleValue] - p.y;
             CGFloat maxUp = MAX([st[@"max"] doubleValue], up);
-            CGFloat dx = fabs(p.x - [st[@"x"] doubleValue]);
-            // mid-gesture diagonal/horizontal drag is a fail: stop tracking it so
-            // it can't fire at the end, and so we don't keep logging stale moves
-            // (v0.0.53: previously tracked to the bitter end even after dx>up)
-            if (maxUp > 10 && dx > maxUp * 0.6) {
-                QGProbe("corner abort %s max=%.0f dx=%.0f", [st[@"key"] UTF8String], maxUp, dx);
+            CGFloat dx = p.x - startX;
+            CGFloat allowed = QGCornerAllowedDX(k, startX, p.x, maxUp);
+            // v0.3.35: only abort on an unmistakable horizontal drag or a
+            // downward pull. Natural left/right arcs are tolerated so they are
+            // never handed back to the system home gesture mid-swipe.
+            if ((maxUp > 10 && fabs(dx) > allowed * 1.25) || up < -30) {
+                QGProbe("corner abort %s max=%.0f dx=%.0f limit=%.0f", k.UTF8String, maxUp, dx, allowed);
                 [QGCornerTouches removeObjectForKey:tk];
                 QGReenableHomeEdgeRecognizer();
                 continue;
             }
-            QGCornerTouches[tk] = @{@"key": st[@"key"], @"x": st[@"x"], @"y": st[@"y"], @"max": @(maxUp)};
-            if (((NSInteger)maxUp) % 60 < 3) QGProbe("corner move %s up=%.0f", [st[@"key"] UTF8String], maxUp);
+            QGCornerTouches[tk] = @{@"key": k, @"x": st[@"x"], @"y": st[@"y"], @"max": @(maxUp)};
+            if (((NSInteger)maxUp) % 60 < 3) QGProbe("corner move %s up=%.0f dx=%.0f", k.UTF8String, maxUp, dx);
         } else if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) {
             NSDictionary *st = QGCornerTouches[tk];
             [QGCornerTouches removeObjectForKey:tk];
             QGReenableHomeEdgeRecognizer();
             if (!st) continue;
+            NSString *k = st[@"key"];
+            CGFloat startX = [st[@"x"] doubleValue];
             CGFloat maxUp = [st[@"max"] doubleValue];
-            CGFloat dx = fabs(p.x - [st[@"x"] doubleValue]);
-            // treat a mid-swipe cancellation (SC/home-bar steals the touch) as a
-            // trigger too, otherwise the distance is truncated below threshold
-            // corner swipes are vertical swipes started in the corner — reject drags
-            // that travel horizontally (diagonal false positives)
-            BOOL actionable = maxUp >= 40 && dx < maxUp * 0.6;
+            CGFloat dx = p.x - startX;
+            CGFloat allowed = QGCornerAllowedDX(k, startX, p.x, maxUp);
+            BOOL actionable = maxUp >= 40 && fabs(dx) <= allowed;
             if (actionable) {
                 CGFloat percent = maxUp / H * 100.0;
-                QGProbe("corner fire %s max=%.0f dx=%.0f percent=%.1f phase=%d", [st[@"key"] UTF8String], maxUp, dx, percent, (int)t.phase);
-                NSString *k = st[@"key"];
+                QGProbe("corner fire %s max=%.0f dx=%.0f limit=%.0f percent=%.1f phase=%d", k.UTF8String, maxUp, dx, allowed, percent, (int)t.phase);
                 dispatch_async(dispatch_get_main_queue(), ^{ QGDispatchCorner(k, percent); });
             } else {
-                QGProbe("corner fail %s max=%.0f dx=%.0f phase=%d", [st[@"key"] UTF8String], maxUp, dx, (int)t.phase);
+                QGProbe("corner fail %s max=%.0f dx=%.0f limit=%.0f phase=%d", k.UTF8String, maxUp, dx, allowed, (int)t.phase);
             }
         }
     }
@@ -2444,15 +2484,17 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
 // NOTHING — the touch belongs to QuickGesture.
 %hook SBMainDisplaySystemGestureManager
 - (BOOL)shouldSystemGestureReceiveTouchWithLocation:(CGPoint)location {
-    if (QGCornerVetoActive()) {
-        QGProbe("veto sys gesture touch (%.0f,%.0f)", location.x, location.y);
+    BOOL zone = QGSystemGestureBlockedInZone(location);
+    if (zone || QGCornerVetoActive()) {
+        QGProbe("veto sys gesture touch (%.0f,%.0f) zone=%d", location.x, location.y, (int)zone);
         return NO;
     }
     return %orig;
 }
 - (BOOL)shouldSystemGestureReceiveTouchWithLocation:(CGPoint)location ignoringUCB:(BOOL)ucb {
-    if (QGCornerVetoActive()) {
-        QGProbe("veto sys gesture touch ucb (%.0f,%.0f)", location.x, location.y);
+    BOOL zone = QGSystemGestureBlockedInZone(location);
+    if (zone || QGCornerVetoActive()) {
+        QGProbe("veto sys gesture touch ucb (%.0f,%.0f) zone=%d", location.x, location.y, (int)zone);
         return NO;
     }
     return %orig;
@@ -2534,9 +2576,91 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
 // pays an XPC hop + FrontBoard queue first. Log-only — %orig always runs — so
 // we can see the full native chain (icon taps, FBS launches, ScreenCore
 // launches) and which handler + args the fast path uses.
+#pragma mark - Zone debug overlay (v0.3.35)
+
+// Visualises the configured corner zones + segment thresholds, like ScreenCore's
+// gesture debug overlay. Never receives touches (hitTest -> nil).
+@interface QGZoneDebugWindow : UIWindow
+@end
+@implementation QGZoneDebugWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { return nil; }
+@end
+
+static QGZoneDebugWindow *g_zoneDebugWin = nil;
+
+static void QGZoneDebugRefresh(void) {
+    BOOL on = [[QGConfig shared].root[@"debugZone"] boolValue];
+    if (!on) {
+        if (g_zoneDebugWin) { g_zoneDebugWin.hidden = YES; g_zoneDebugWin = nil; }
+        return;
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    if (!app) return;
+    CGSize scr = [UIScreen mainScreen].bounds.size;
+    if (scr.width < 100) return;
+    QGZoneDebugWindow *win = g_zoneDebugWin;
+    if (!win) {
+        win = [[QGZoneDebugWindow alloc] initWithFrame:CGRectMake(0, 0, scr.width, scr.height)];
+        win.windowLevel = 15;
+        win.userInteractionEnabled = NO;
+        win.backgroundColor = [UIColor clearColor];
+        g_zoneDebugWin = win;
+    }
+    win.frame = CGRectMake(0, 0, scr.width, scr.height);
+    win.hidden = NO;
+    for (UIView *v in [win.subviews copy]) [v removeFromSuperview];
+    UIView *canvas = [[UIView alloc] initWithFrame:win.bounds];
+    canvas.backgroundColor = [UIColor clearColor];
+    canvas.userInteractionEnabled = NO;
+    [win addSubview:canvas];
+
+    CGFloat h = 0, pct = 0;
+    QGCornerZoneParams(scr, &h, &pct);
+    CGFloat wZone = scr.width * pct / 100.0;
+    for (NSString *key in @[@"cornerLeft", @"cornerRight"]) {
+        BOOL left = [key isEqualToString:@"cornerLeft"];
+        CGRect r = CGRectMake(left ? 0 : scr.width - wZone, scr.height - h, wZone, h);
+        UIView *box = [[UIView alloc] initWithFrame:r];
+        box.backgroundColor = [[UIColor redColor] colorWithAlphaComponent:0.20];
+        box.layer.borderColor = [UIColor redColor].CGColor;
+        box.layer.borderWidth = 2;
+        [canvas addSubview:box];
+
+        UILabel *tag = [[UILabel alloc] initWithFrame:CGRectMake(r.origin.x + 6, r.origin.y + 4, r.size.width - 12, 18)];
+        tag.text = [NSString stringWithFormat:@"%@  H=%.0fpt W=%.0f%%", left ? @"L" : @"R", h, pct];
+        tag.textColor = [UIColor whiteColor];
+        tag.font = [UIFont boldSystemFontOfSize:11];
+        tag.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.5];
+        [canvas addSubview:tag];
+
+        for (NSDictionary *seg in [[QGConfig shared] segmentsForCorner:key]) {
+            CGFloat p = [seg[@"percent"] doubleValue];
+            if (p <= 0 || p > 100) continue;
+            CGFloat y = scr.height - scr.height * p / 100.0;
+            UIView *line = [[UIView alloc] initWithFrame:CGRectMake(r.origin.x, y, r.size.width, 1.5)];
+            line.backgroundColor = [UIColor yellowColor];
+            [canvas addSubview:line];
+            UILabel *lab = [[UILabel alloc] initWithFrame:CGRectMake(r.origin.x + 4, y - 16, r.size.width - 8, 15)];
+            lab.text = [NSString stringWithFormat:@"%.0f%%", p];
+            lab.textColor = [UIColor yellowColor];
+            lab.font = [UIFont systemFontOfSize:10];
+            [canvas addSubview:lab];
+        }
+    }
+    UILabel *banner = [[UILabel alloc] initWithFrame:CGRectMake(8, 44, scr.width - 16, 22)];
+    banner.text = [NSString stringWithFormat:@"QuickGesture 区域调试  H=%.0fpt W=%.0f%%", h, pct];
+    banner.textColor = [UIColor whiteColor];
+    banner.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.65];
+    banner.font = [UIFont boldSystemFontOfSize:11];
+    banner.textAlignment = NSTextAlignmentCenter;
+    [canvas addSubview:banner];
+    QGProbe("zone debug shown h=%.0f pct=%.0f", h, pct);
+}
+
 %ctor {
     %init;
     [QGConfig shared]; // warm up + register darwin observer
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ QGZoneDebugRefresh(); });
     // v0.2.0: run the runtime scan twice — early probes are lost while the
     // phone reconnects VPN right after respring (0.1.9: scan+prewarm all lost)
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ QGScanLaunchAPIs(); });
