@@ -144,7 +144,6 @@ static NSArray *QGSystemActionTuple(NSString *value) {
             @"lockScreen":     @[@"锁屏",         @"lock.fill"],
             @"controlCenter":  @[@"打开控制中心", @"slider.horizontal.3"],
             @"notificationCenter": @[@"打开通知中心", @"bell.badge.fill"],
-            @"appSwitcher":    @[@"打开多任务",   @"square.stack.3d.up"],
             @"flashlight":     @[@"开关手电筒",   @"flashlight.on.fill"],
             @"mute":           @[@"切换铃声/静音", @"bell.slash.fill"],
             @"screenRecord":   @[@"开关录屏",     @"record.circle"],
@@ -179,6 +178,9 @@ static NSString *QGSystemActionSymbol(NSString *value) {
     QGAction *a = [QGAction new];
     a.type = d[@"type"] ?: @"app";
     a.value = d[@"value"];
+    // v0.3.44: "打开多任务" removed — silently drop it from old configs so
+    // no dead button remains in the panel (all callers nil-check fromDict).
+    if ([a.type isEqualToString:@"system"] && [a.value isEqualToString:@"appSwitcher"]) return nil;
     a.title = d[@"title"];
     a.icon = d[@"icon"];
     return a;
@@ -500,7 +502,6 @@ static void QGDumpURLOpeners(void) {
 + (void)qg_sysLockScreen;
 + (void)qg_sysControlCenter;
 + (void)qg_sysNotificationCenter;
-+ (void)qg_sysAppSwitcher;
 + (void)qg_sysFlashlight;
 + (void)openURL:(NSString *)urlString;
 + (void)launchApp:(NSString *)bundleID;
@@ -516,11 +517,15 @@ static void QGDumpURLOpeners(void) {
 static id QGSysInstance(const char *name) {
     Class c = objc_getClass(name);
     if (!c) return nil;
+    // v0.3.44: several SpringBoard controllers do not use sharedInstance
+    // (SBUserAgent / SBBacklightController use their own named singletons).
+    NSArray *sels = @[@"sharedInstance", @"sharedManager", @"sharedBacklightController",
+                      @"sharedUserAgent", @"sharedController", @"defaultController"];
     @try {
-        if ([c respondsToSelector:@selector(sharedInstance)])
-            return ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedInstance));
-        if ([c respondsToSelector:@selector(sharedManager)])
-            return ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedManager));
+        for (NSString *n in sels) {
+            SEL s = NSSelectorFromString(n);
+            if ([c respondsToSelector:s]) return ((id (*)(id, SEL))objc_msgSend)(c, s);
+        }
     } @catch (__unused NSException *e) {}
     return nil;
 }
@@ -780,6 +785,74 @@ static void QGSysDumpAll(id obj, const char *label, int limit) {
     free(ms);
 }
 
+#pragma mark - VPN respring restore (v0.3.44)
+// SpringBoard is killed without a reliable "about to respring" hook, so we
+// cannot snapshot state at shutdown. Instead we persist the config that
+// QuickGesture last CONNECTED (and clear it on an explicit disconnect), then
+// at boot reconnect it if it is still enabled but no longer active.
+static NSString *const kQGVPNStatePath = @"/var/mobile/Library/QuickGesture/vpn_state.txt";
+static void QGVPNRemember(BOOL on, NSString *name) {
+    @try {
+        if (!on) {
+            [[NSFileManager defaultManager] removeItemAtPath:kQGVPNStatePath error:nil];
+            QGProbe("sys vpn restore marker cleared");
+            return;
+        }
+        NSString *s = [NSString stringWithFormat:@"%@\n%lld\n", name ?: @"",
+                       (long long)[[NSDate date] timeIntervalSince1970]];
+        [[NSFileManager defaultManager] createDirectoryAtPath:[kQGVPNStatePath stringByDeletingLastPathComponent]
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+        [s writeToFile:kQGVPNStatePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        QGProbe("sys vpn restore marker set cfg=%s", [name UTF8String] ?: "?");
+    } @catch (__unused NSException *e) {}
+}
+static void QGVPNRestoreIfNeeded(void) {
+    NSString *s = [NSString stringWithContentsOfFile:kQGVPNStatePath
+                                            encoding:NSUTF8StringEncoding error:nil];
+    NSArray *lines = [s componentsSeparatedByString:@"\n"];
+    NSString *name = lines.count ? lines[0] : nil;
+    long long ts = lines.count > 1 ? [lines[1] longLongValue] : 0;
+    long long now = (long long)[[NSDate date] timeIntervalSince1970];
+    if (!name.length || ts <= 0 || now - ts > 900) {
+        QGProbe("sys vpn restore skip marker=%s age=%lld", [name UTF8String] ?: "nil", now - ts);
+        return;
+    }
+    dlopen("/System/Library/Frameworks/NetworkExtension.framework/NetworkExtension", RTLD_LAZY);
+    Class tunnelCls = objc_getClass("NETunnelProviderManager");
+    Class vpnCls = objc_getClass("NEVPNManager");
+    SEL loadAll = sel_registerName("loadAllFromPreferencesWithCompletionHandler:");
+    Class loadCls = (tunnelCls && [tunnelCls respondsToSelector:loadAll]) ? tunnelCls
+                  : ((vpnCls && [vpnCls respondsToSelector:loadAll]) ? vpnCls : Nil);
+    if (!loadCls) { QGProbe("sys vpn restore: loadAll unavailable"); return; }
+    void (^restore)(NSArray *, NSError *) = ^(NSArray *list, NSError *err) {
+        QGProbe("sys vpn restore loadAll count=%lu err=%s", (unsigned long)list.count,
+                err ? [err.localizedDescription UTF8String] : "nil");
+        for (id m in list) {
+            NSString *n = nil;
+            @try { n = [m valueForKey:@"localizedDescription"]; } @catch (__unused NSException *e) {}
+            if (![n isEqualToString:name]) continue;
+            BOOL en = NO;
+            QGSysGetBool(m, @[@"isEnabled", @"enabled"], &en);
+            id conn = nil;
+            @try { conn = [m valueForKey:@"connection"]; } @catch (__unused NSException *e) {}
+            long long st = QGSysInt(conn, @"status", 0);
+            QGProbe("sys vpn restore target=%s enabled=%d status=%lld", [n UTF8String] ?: "?", (int)en, st);
+            if (!en) { QGProbe("sys vpn restore skipped: config disabled in Settings"); QGVPNRemember(NO, nil); return; }
+            if (st == 2 || st == 3 || st == 4) { QGProbe("sys vpn restore already active"); return; }
+            if (QGSysStartTunnel(conn)) { QGProbe("sys vpn restore started tunnel"); return; }
+            QGProbe("sys vpn restore: no start API, re-saving enabled config");
+            QGSysInvoke(m, @"saveToPreferencesWithCompletionHandler:", @[[NSNull null]]);
+            return;
+        }
+        QGProbe("sys vpn restore config not found");
+    };
+    @try {
+        ((void (*)(id, SEL, id))objc_msgSend)((id)loadCls, loadAll, restore);
+    } @catch (NSException *e) {
+        QGProbe("sys vpn restore loadAll threw %s", e.name.UTF8String ?: "?");
+    }
+}
+
 // prewarm the in-memory icon cache for every configured app (called from
 // QGConfig reload, runs off-main) so the panel opens with icons in place
 static void QGPrewarmIcons(NSDictionary *root) {
@@ -1001,7 +1074,6 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     else if ([value isEqualToString:@"lockScreen"]) [self qg_sysLockScreen];
     else if ([value isEqualToString:@"controlCenter"]) [self qg_sysControlCenter];
     else if ([value isEqualToString:@"notificationCenter"]) [self qg_sysNotificationCenter];
-    else if ([value isEqualToString:@"appSwitcher"]) [self qg_sysAppSwitcher];
     else if ([value isEqualToString:@"flashlight"]) [self qg_sysFlashlight];
     else if ([value isEqualToString:@"mute"]) [self qg_sysToggleMute];
     else if ([value isEqualToString:@"screenRecord"]) [self qg_sysToggleScreenRecording];
@@ -1181,7 +1253,13 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
         QGProbe("sys vpn current picked=%s active=%d enabled=%d -> %s",
                 object_getClassName(target), (int)(active != nil), (int)(enabledCfg != nil),
                 active ? "disconnect" : "connect");
-        [self qg_sysVPNApply:target connect:(active == nil)];
+        BOOL connecting = (active == nil);
+        NSString *cfgName = nil;
+        @try { cfgName = [target valueForKey:@"localizedDescription"]; } @catch (__unused NSException *e) {}
+        // v0.3.44: remember the config we just connected for post-respring
+        // restore; an explicit disconnect clears the marker.
+        QGVPNRemember(connecting, cfgName ?: [NSString stringWithUTF8String:object_getClassName(target)]);
+        [self qg_sysVPNApply:target connect:connecting];
     };
     SEL loadAll = sel_registerName("loadAllFromPreferencesWithCompletionHandler:");
     Class loadCls = (tunnelCls && [tunnelCls respondsToSelector:loadAll]) ? tunnelCls
@@ -1262,21 +1340,35 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
             BOOL after = locked;
             QGSysGetBool(m, @[@"isUILocked", @"isLockScreenActive"], &after);
             QGProbe("sys lockScreen verify locked=%d -> %d", (int)locked, (int)after);
-            return;
         }
     }
-    // Fall back to the backlight controller so the display actually sleeps.
-    for (NSString *cn in @[@"SBBacklightController", @"SBSleepController", @"SBIdleTimerService"]) {
+    // v0.3.44: locking the UI alone leaves the display ON. Dim the backlight
+    // with the same SpringBoard path the sleep button uses. Never return after
+    // the UI lock, otherwise this whole block is dead code.
+    NSArray *dimClasses = @[@"SBBacklightController", @"SBUserAgent", @"SBSleepController",
+                            @"SBIdleTimerService", @"SBDisplayManager"];
+    NSArray *dimSels = @[@"setBacklightFactor:source:", @"_setBacklightFactor:source:",
+                         @"lockAndDimDevice", @"lockAndDimDeviceForReason:",
+                         @"setBacklightFactor:", @"setScreenAsleep:",
+                         @"dimScreen", @"turnOffScreen", @"sleep"];
+    BOOL dimmed = NO;
+    for (NSString *cn in dimClasses) {
         id b = QGSysInstance(cn.UTF8String);
+        if (!b) b = (id)objc_getClass(cn.UTF8String); // class-method fallback
         if (!b) continue;
         QGSysDump(b, cn.UTF8String);
-        if (QGSysTry(b, @[@"setBacklightFactor:source:", @"setScreenAsleep:",
-                          @"setBacklightFactor:", @"turnOffScreen", @"sleep"],
-                     @[@0, @1, [NSNull null]], "lockScreen")) return;
+        if (QGSysTry(b, dimSels, @[@0, @1, [NSNull null]], "lockScreen dim")) {
+            QGProbe("sys lockScreen dim via %s", cn.UTF8String);
+            dimmed = YES;
+            break;
+        }
+        QGSysDumpAll(b, cn.UTF8String, 60); // exact selector list for the log
     }
-    QGProbe("sys lockScreen ALL PATHS FAILED");
-    QGSysDumpAll(m, "SBLockScreenManager", 60);
-    QGSysDumpClasses("Backlight");
+    if (!dimmed) {
+        QGProbe("sys lockScreen dim ALL PATHS FAILED");
+        QGSysDumpAll(m, "SBLockScreenManager", 60);
+        QGSysDumpClasses("Backlight");
+    }
 }
 + (void)qg_sysControlCenter {
     id m = QGSysInstance("SBControlCenterController");
@@ -1310,32 +1402,6 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     id p = QGSysInstance("SBCoverSheetPresentationManager");
     if (p) QGSysDumpAll(p, "SBCoverSheetPresentationManager", 80);
 }
-+ (void)qg_sysAppSwitcher {
-    // v0.3.43: SBMainWorkspace has no show* selector. Try the switcher view
-    // controllers directly, then dump their full method lists for the log.
-    NSArray *classNames = @[@"SBMainSwitcherViewController", @"SBAppSwitcherController",
-                            @"SBFluidSwitcherViewController", @"SBMainWorkspace",
-                            @"SBMainSwitcherWindow", @"SBAppSwitcherModel",
-                            @"SBFluidSwitcherGestureManager"];
-    NSArray *names = @[@"showAppSwitcher", @"presentAppSwitcher", @"showSwitcher",
-                       @"showAppSwitcherAnimated:", @"presentAppSwitcherAnimated:",
-                       @"showSwitcherAnimated:", @"setShowingSwitcher:animated:",
-                       @"toggleAppSwitcher", @"activateAppSwitcher", @"show",
-                       @"presentAnimated:", @"showAnimated:"];
-    NSArray *args = @[@1, @1, [NSNull null], [NSNull null]];
-    for (NSString *cn in classNames) {
-        id m = QGSysInstance(cn.UTF8String);
-        if (!m) continue;
-        QGSysDump(m, cn.UTF8String);
-        if (QGSysTry(m, names, args, "appSwitcher")) return;
-    }
-    QGProbe("sys appSwitcher ALL PATHS FAILED");
-    QGSysDumpClasses("Switcher");
-    for (NSString *cn in @[@"SBMainSwitcherViewController", @"SBAppSwitcherController"]) {
-        id mm = QGSysInstance(cn.UTF8String);
-        if (mm) QGSysDumpAll(mm, cn.UTF8String, 70);
-    }
-}
 + (void)qg_sysFlashlight {
     dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
     Class c = objc_getClass("AVCaptureDevice");
@@ -1368,70 +1434,61 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
             av = ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedAVSystemController));
     } @catch (__unused NSException *e) {}
     QGSysDump(av, "AVSystemController");
-    // v0.3.43: -setAttribute:forKey:error: exists but returned NO with a NULL
-    // error pointer; pass a real NSError** so the log shows the reason, and
-    // try both NSNumber and NSString attribute values. KVC access to
-    // "RingerMute" only raises NSUnknownKeyException — dropped entirely.
-    if (av) {
-        SEL read = sel_registerName("attributeForKey:");
-        SEL set  = sel_registerName("setAttribute:forKey:error:");
-        QGProbe("sys mute api attr=%d set=%d", (int)[av respondsToSelector:read],
-                (int)[av respondsToSelector:set]);
-        if ([av respondsToSelector:set]) {
-            for (NSString *key in @[@"RingerMute", @"ringerMute", @"RingerMuted"]) {
-                id cur = nil;
-                @try {
-                    if ([av respondsToSelector:read])
-                        cur = ((id (*)(id, SEL, id))objc_msgSend)(av, read, key);
-                } @catch (NSException *e) { QGProbe("sys mute read threw %s", e.name.UTF8String ?: "?"); }
-                BOOL muted = ([cur respondsToSelector:@selector(boolValue)] ? [cur boolValue] : (cur != nil));
-                BOOL next = !muted;
-                QGProbe("sys mute key=%s cur=%s muted=%d", key.UTF8String,
-                        [[cur description] UTF8String] ?: "nil", (int)muted);
-                for (id val in @[@(next), (next ? @"1" : @"0")]) {
-                    NSError *__autoreleasing err = nil;
-                    BOOL ok = NO;
-                    @try {
-                        ok = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(av, set, val, key, &err);
-                    } @catch (NSException *e) { QGProbe("sys mute set threw %s", e.name.UTF8String ?: "?"); }
-                    QGProbe("sys mute set key=%s val=%s ok=%d err=%s", key.UTF8String,
-                            [[val description] UTF8String] ?: "?", (int)ok,
-                            err ? [err.localizedDescription UTF8String] : "nil");
-                    if (!ok) continue;
-                    id after = nil;
-                    @try {
-                        if ([av respondsToSelector:read])
-                            after = ((id (*)(id, SEL, id))objc_msgSend)(av, read, key);
-                    } @catch (__unused NSException *e) {}
-                    if (!after || ([after respondsToSelector:@selector(boolValue)] && [after boolValue] == next)) {
-                        QGProbe("sys mute success -> %d", (int)next);
-                        return;
-                    }
-                }
-            }
-            if (QGSysTry(av, @[@"toggleActiveCategoryMuted", @"toggleMute", @"toggleRingerMute"],
-                         @[], "mute")) return;
-        }
-    }
-    // SpringBoard-side ringer control (class scan showed SBRingerControl).
+    static BOOL qgRingerMuted = NO;
+    BOOL want = !qgRingerMuted; // YES = mute
+    BOOL attempted = NO;
+    // v0.3.43 proved -setAttribute:forKey:error: rejects RingerMute with
+    // "unsupported attribute" on iOS 17, and -toggleActiveCategoryMuted only
+    // mutes the current playback category. Look for the real SpringBoard
+    // ringer-switch controller first, verifying its getter actually flips.
+    NSArray *sels = @[@"toggleRingerSwitch", @"toggleMute", @"toggleRingerMute",
+                      @"toggleSilentMode", @"setRingerMuted:", @"setMuted:",
+                      @"setSilentMode:", @"setRingerSwitchEnabled:", @"setRingerSwitchState:"];
+    NSArray *getters = @[@"isMuted", @"isRingerMuted", @"ringerMute", @"silentMode",
+                         @"isRingerMuteEnabled"];
     for (NSString *cn in @[@"SBRingerControl", @"SBVolumeController", @"SBMediaController",
-                            @"SBRingerHardwareButton", @"SBRingerController"]) {
-        id m = QGSysInstance(cn.UTF8String);
+                            @"SBRingerHardwareButton", @"SBRingerController",
+                            @"SBRingerHUDViewController"]) {
+        id m = QGSysInstance(cn.UTF8String) ?: (id)objc_getClass(cn.UTF8String);
         if (!m) continue;
         QGSysDump(m, cn.UTF8String);
-        BOOL st = NO;
-        BOOL have = QGSysGetBool(m, @[@"isMuted", @"isRingerMuted", @"ringerMute",
-                                     @"silentMode", @"isRingerMuteEnabled"], &st);
-        BOOL want = have ? !st : YES;
-        if (QGSysTry(m, @[@"toggleMute", @"toggleRingerMute", @"toggleSilentMode",
-                          @"toggleRingerSwitch", @"setRingerMuted:", @"setMuted:",
-                          @"setSilentMode:", @"setRingerSwitchEnabled:"],
-                     @[@(want), @1, [NSNull null]], "mute")) return;
+        BOOL before = NO;
+        BOOL have = QGSysGetBool(m, getters, &before);
+        if (QGSysTry(m, sels, @[@(want), @1, [NSNull null]], "mute")) {
+            attempted = YES;
+            BOOL after = before;
+            QGSysGetBool(m, getters, &after);
+            QGProbe("sys mute %s verify %d -> %d have=%d", cn.UTF8String,
+                    (int)before, (int)after, (int)have);
+            if (after != before || !have) { qgRingerMuted = want; return; }
+        }
     }
-    QGProbe("sys mute ALL PATHS FAILED");
-    if (av) QGSysDumpAll(av, "AVSystemController", 70);
-    id rc = QGSysInstance("SBRingerControl");
-    if (rc) QGSysDumpAll(rc, "SBRingerControl", 70);
+    // Celestial volume path: setting the ringtone category volume to 0 is the
+    // iOS 17 equivalent of flipping the silent switch (Celestial no longer
+    // exposes the RingerMute attribute). Firing alone is NOT proof, so the
+    // diagnostic dump below still runs.
+    if (av) {
+        float vol = qgRingerMuted ? 0.7f : 0.0f;
+        NSNumber *v = @(vol);
+        NSString *fired = QGSysTry(av, @[@"setVolumeTo:forCategory:retainFullMute:"],
+                                   @[v, @"Ringtone", @1], "mute volume");
+        if (!fired) fired = QGSysTry(av, @[@"setVolumeForRouteTo:forCategory:mode:route:deviceIdentifier:andRouteSubtype:"],
+                                     @[v, @"Ringtone", [NSNull null], [NSNull null],
+                                       [NSNull null], [NSNull null]], "mute volume");
+        if (fired) {
+            attempted = YES;
+            QGSysTry(av, @[@"postFullMuteDidChangeNotification:"], @[[NSNull null]], "mute notify");
+            qgRingerMuted = want;
+            QGProbe("sys mute volume fired (unverified) volume=%.2f muted=%d volsel=%s",
+                    vol, (int)qgRingerMuted, fired.UTF8String);
+        }
+    }
+    if (!attempted) QGProbe("sys mute ALL PATHS FAILED");
+    // Always emit the exact selector inventory with the probe on: if the
+    // volume path is a no-op, one more log pins down the real iOS 17 API.
+    if (av) QGSysDumpAll(av, "AVSystemController", 80);
+    id rc = QGSysInstance("SBRingerControl") ?: (id)objc_getClass("SBRingerControl");
+    if (rc) QGSysDumpAll(rc, "SBRingerControl", 80);
     QGSysDumpClasses("Ringer");
 }
 
@@ -1467,37 +1524,43 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     } @catch (__unused NSException *e) {}
     QGSysDump(rec, "RPScreenRecorder");
     BOOL isRec = NO;
-    BOOL have = QGSysGetBool(rec, @[@"systemRecording", @"isRecording", @"recording"], &isRec);
-    BOOL start = !isRec;
-    QGProbe("sys record replaykit=%s system=%d have=%d -> %s",
-            rec ? object_getClassName(rec) : "nil", (int)isRec, (int)have, start ? "start" : "stop");
-    // v0.3.43: -startRecordingWithHandler: is IN-APP recording and fails in
-    // SpringBoard ("无法开始录制"). The control center uses the *system*
-    // recording selectors, which the method dump confirmed are present.
+    BOOL have = QGSysGetBool(rec, @[@"isRecording", @"recording"], &isRec);
+    static BOOL qgRecording = NO;
+    // v0.3.44: -systemRecording returns 1 inside SpringBoard even when no
+    // recording is running, so v0.3.43 ALWAYS took the stop branch and never
+    // called a start API. Track our own toggle state; async handlers correct
+    // it if iOS refuses the call.
+    BOOL start = !qgRecording;
+    QGProbe("sys record replaykit=%s isRecording=%d have=%d local=%d -> %s",
+            rec ? object_getClassName(rec) : "nil", (int)isRec, (int)have,
+            (int)qgRecording, start ? "start" : "stop");
     // ARC copies these to the heap when stored in strong locals, so the async
     // ReplayKit handlers stay alive after this method returns.
     void (^startHandler)(NSError *) = ^(NSError *err) {
-        QGProbe("sys record system start err=%s", err ? [err.localizedDescription UTF8String] : "nil");
+        qgRecording = (err == nil);
+        QGProbe("sys record system start err=%s local=%d",
+                err ? [err.localizedDescription UTF8String] : "nil", (int)qgRecording);
     };
     void (^stopHandler)(id, NSError *) = ^(id url, NSError *err) {
-        QGProbe("sys record system stop err=%s url=%s",
+        qgRecording = NO;
+        QGProbe("sys record system stop err=%s url=%s local=0",
                 err ? [err.localizedDescription UTF8String] : "nil",
                 url ? [[url description] UTF8String] : "nil");
     };
     if (start) {
         if (QGSysTry(rec, @[@"startSystemRecordingWithMicrophoneEnabled:handler:"],
-                     @[@0, startHandler], "record")) return;
+                     @[@0, startHandler], "record")) { qgRecording = YES; return; }
         if (QGSysTry(rec, @[@"startSystemRecordingWithHandler:", @"startRecordingWithHandler:"],
-                     @[startHandler], "record")) return;
+                     @[startHandler], "record")) { qgRecording = YES; return; }
         if (QGSysTry(rec, @[@"setSystemRecording:", @"startSystemRecording"],
-                     @[@1], "record")) return;
+                     @[@1], "record")) { qgRecording = YES; return; }
     } else {
         if (QGSysTry(rec, @[@"stopSystemRecordingWithURLHandler:", @"stopSystemRecording:"],
-                     @[stopHandler], "record")) return;
+                     @[stopHandler], "record")) { qgRecording = NO; return; }
         if (QGSysTry(rec, @[@"setSystemRecording:", @"stopSystemRecording"],
-                     @[@0], "record")) return;
+                     @[@0], "record")) { qgRecording = NO; return; }
     }
-    if (QGSysReplayKitToggle(rec, start)) return;
+    if (QGSysReplayKitToggle(rec, start)) { qgRecording = start; return; }
     QGProbe("sys record ALL PATHS FAILED");
     QGSysDumpAll(rec, "RPScreenRecorder", 70);
 }
@@ -3602,6 +3665,9 @@ static void QGZoneDebugRefresh(void) {
     // phone reconnects VPN right after respring (0.1.9: scan+prewarm all lost)
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ QGScanLaunchAPIs(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ QGScanLaunchAPIs(); });
+    // v0.3.44: after a respring, re-connect the VPN config QuickGesture last
+    // opened (only if still enabled and not already active).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ QGVPNRestoreIfNeeded(); });
     // v0.2.1: boot-time icon prewarm must run LATE — off-main UIImage calls
     // throw during early boot (+5s failed silently, +31s proven safe). This
     // kills the remaining first-panel-open stagger (self-heal is the backstop).

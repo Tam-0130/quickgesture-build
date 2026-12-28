@@ -247,7 +247,6 @@ static inline NSArray<NSDictionary *> *QGSystemActionCatalog(void) {
         @{@"value": @"lockScreen",     @"name": @"锁屏",           @"detail": @"立即锁定屏幕",                       @"symbol": @"lock.fill"},
         @{@"value": @"controlCenter",   @"name": @"打开控制中心",   @"detail": @"下拉呼出控制中心",                   @"symbol": @"slider.horizontal.3"},
         @{@"value": @"notificationCenter", @"name": @"打开通知中心", @"detail": @"呼出通知中心",                     @"symbol": @"bell.badge.fill"},
-        @{@"value": @"appSwitcher",     @"name": @"打开多任务",     @"detail": @"呼出 App 切换器",                   @"symbol": @"square.stack.3d.up"},
         @{@"value": @"flashlight",      @"name": @"开关手电筒",     @"detail": @"切换后置手电筒",                     @"symbol": @"flashlight.on.fill"},
         @{@"value": @"mute",           @"name": @"切换铃声/静音",   @"detail": @"翻转系统响铃与静音状态（静音键同款）",   @"symbol": @"bell.slash.fill"},
         @{@"value": @"screenRecord",   @"name": @"开关录屏",       @"detail": @"开始/停止系统屏幕录制",                 @"symbol": @"record.circle"},
