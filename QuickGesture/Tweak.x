@@ -677,16 +677,20 @@ static BOOL QGSysReplayKitToggle(id rec, BOOL start) {
     SEL s = start ? sel_registerName("startRecordingWithHandler:") : sel_registerName("stopRecordingWithHandler:");
     if (![rec respondsToSelector:s]) return NO;
     @try {
+        // Strong locals -> ARC copies the blocks to the heap before the async
+        // completion handlers fire (objc_msgSend's parameter is typed `id`).
         if (start) {
-            ((void (*)(id, SEL, id))objc_msgSend)(rec, s, ^(NSError *err) {
+            void (^handler)(NSError *) = ^(NSError *err) {
                 QGProbe("sys record replaykit start err=%s", err ? [err.localizedDescription UTF8String] : "nil");
-            });
+            };
+            ((void (*)(id, SEL, id))objc_msgSend)(rec, s, handler);
         } else {
-            ((void (*)(id, SEL, id))objc_msgSend)(rec, s, ^(id preview, NSError *err) {
+            void (^handler)(id, NSError *) = ^(id preview, NSError *err) {
                 QGProbe("sys record replaykit stop err=%s preview=%s",
                         err ? [err.localizedDescription UTF8String] : "nil",
                         preview ? object_getClassName(preview) : "nil");
-            });
+            };
+            ((void (*)(id, SEL, id))objc_msgSend)(rec, s, handler);
         }
         QGProbe("sys record replaykit %s fired", start ? "start" : "stop");
         return YES;
@@ -1001,11 +1005,12 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     }
     @try {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(mgr, @selector(setEnabled:), on);
-        ((void (*)(id, SEL, id))objc_msgSend)(mgr, save, ^(NSError *err) {
+        void (^saved)(NSError *) = ^(NSError *err) {
             QGProbe("sys vpn save enabled=%d err=%s", (int)on,
                     err ? [err.localizedDescription UTF8String] : "nil");
             if (then) then(err == nil);
-        });
+        };
+        ((void (*)(id, SEL, id))objc_msgSend)(mgr, save, saved);
     } @catch (NSException *e) {
         QGProbe("sys vpn save threw %s", e.name.UTF8String ?: "?");
         if (then) then(NO);
