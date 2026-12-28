@@ -13,6 +13,15 @@
 @interface QuickGesturePrefs : PSListController
 @end
 
+// v0.3.40: fallback detail controller for toggle rows — never a real editor.
+@implementation QGToggleDetailController
+- (NSArray *)specifiers { return _specifiers ?: (_specifiers = [NSMutableArray array]); }
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self.navigationController popViewControllerAnimated:YES];
+}
+@end
+
 @implementation QuickGesturePrefs
 
 - (NSArray *)specifiers {
@@ -73,13 +82,33 @@
                                                       target:self
                                                          set:NULL
                                                          get:NULL
-                                                      detail:[QGCornerListController class]
-                                                        cell:PSLinkCell
-                                                        edit:Nil];
+                                                        detail:[QGToggleDetailController class]
+                                                          cell:PSLinkCell
+                                                          edit:Nil];
     [dbg setProperty:@"debugZoneToggle" forKey:@"gestureKey"];
     [dbg setProperty:[self toggleSubtitleFor:@"debugZone"] forKey:@"subtitle"];
     [dbg setProperty:@"点击本行或右侧开关切换：开启后以红色半透明高亮显示左右角落触发区域，并以黄线标出各分段阈值百分比；调整区域滑杆时实时更新。仅用于调试，不影响触摸。" forKey:@"footerText"];
     [s addObject:dbg];
+
+    // v0.3.40: keep both debug toggle rows next to each other in their own
+    // group (not in the last section) and use the same neutral detail class.
+    // v0.3.39 put this row alone in the trailing section with a corner editor
+    // as its detail class; the section/row replay resolved nil here, so no
+    // switch was drawn and tapping fell through into the corner gesture page.
+    PSSpecifier *advGroup = [PSSpecifier groupSpecifierWithName:@"调试"];
+    [advGroup setProperty:@YES forKey:@"qgGroup"];
+    [advGroup setProperty:@"探针日志默认关闭。开启后插件会向 10.8.8.5:8899 发送 UDP 调试日志（需本机运行 UDP 接收端）；仅排障时开启。" forKey:@"footerText"];
+    [s addObject:advGroup];
+    PSSpecifier *probe = [PSSpecifier preferenceSpecifierNamed:@"UDP 探针日志（调试）"
+                                                        target:self
+                                                           set:NULL
+                                                           get:NULL
+                                                        detail:[QGToggleDetailController class]
+                                                          cell:PSLinkCell
+                                                          edit:Nil];
+    [probe setProperty:@"debugProbeToggle" forKey:@"gestureKey"];
+    [probe setProperty:[self toggleSubtitleFor:@"debugProbe"] forKey:@"subtitle"];
+    [s addObject:probe];
 
     PSSpecifier *iconGGroup = [PSSpecifier groupSpecifierWithName:@"主屏图标手势"];
     [iconGGroup setProperty:@YES forKey:@"qgGroup"];
@@ -110,23 +139,6 @@
                                                          edit:Nil];
     [s addObject:autoH];
     [s addObject:[self sliderSpec:@"面板固定高度（pt）" key:@"panelHeight" min:120 max:600 def:240 segmented:NO]];
-
-    // v0.3.39: runtime UDP probe switch. Probes stay compiled into the tweak;
-    // nothing is sent (no socket, no NSLog) until this is turned on.
-    PSSpecifier *advGroup = [PSSpecifier groupSpecifierWithName:@"调试"];
-    [advGroup setProperty:@YES forKey:@"qgGroup"];
-    [advGroup setProperty:@"探针日志默认关闭。开启后插件会向 10.8.8.5:8899 发送 UDP 调试日志（需本机运行 UDP 接收端）；仅排障时开启。" forKey:@"footerText"];
-    [s addObject:advGroup];
-    PSSpecifier *probe = [PSSpecifier preferenceSpecifierNamed:@"UDP 探针日志（调试）"
-                                                        target:self
-                                                           set:NULL
-                                                           get:NULL
-                                                        detail:[QGCornerListController class]
-                                                          cell:PSLinkCell
-                                                          edit:Nil];
-    [probe setProperty:@"debugProbeToggle" forKey:@"gestureKey"];
-    [probe setProperty:[self toggleSubtitleFor:@"debugProbe"] forKey:@"subtitle"];
-    [s addObject:probe];
 
     QGPROBE("makeSpecifiers done, count=%lu", (unsigned long)s.count);
     return s;
@@ -180,6 +192,28 @@
     return on ? @"当前：开启（点击关闭）" : @"当前：关闭（点击开启）";
 }
 
+// v0.3.40: never rely on section/row replay alone for toggle rows. Prefer the
+// specifier Preferences bound to the cell, then fall back to the replay, then
+// to the visible title. A linear lookup by gestureKey finds the real specifier
+// for subtitle updates regardless of where the row ended up on screen.
+- (PSSpecifier *)qg_specifierForIndexPath:(NSIndexPath *)indexPath tableView:(UITableView *)tableView {
+    PSSpecifier *sp = QGCellSpecifier([tableView cellForRowAtIndexPath:indexPath]);
+    if (sp) return sp;
+    return QGSpecifierAtIndexPath(self.specifiers, indexPath);
+}
+- (PSSpecifier *)qg_specifierForGestureKey:(NSString *)key {
+    if (!key.length) return nil;
+    for (PSSpecifier *sp in self.specifiers)
+        if ([[sp propertyForKey:@"gestureKey"] isEqualToString:key]) return sp;
+    return nil;
+}
+- (NSString *)qg_gestureKeyForCell:(UITableViewCell *)cell {
+    NSString *title = cell.textLabel.text ?: @"";
+    if ([title rangeOfString:@"UDP 探针日志"].location != NSNotFound) return @"debugProbeToggle";
+    if ([title rangeOfString:@"显示角落区域"].location != NSNotFound) return @"debugZoneToggle";
+    return nil;
+}
+
 - (PSSpecifier *)linkSpec:(NSString *)title key:(NSString *)key {
     Class detail = [key hasPrefix:@"corner"] ? [QGCornerListController class] : [QGGestureListController class];
     PSSpecifier *spec = [PSSpecifier preferenceSpecifierNamed:title
@@ -202,8 +236,9 @@
 // taps anywhere on the row — including the switch — go to didSelectRowAtIndexPath.
 - (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
     @try { [super tableView:tableView willDisplayCell:cell forRowAtIndexPath:indexPath]; } @catch (NSException *e) {}
-    PSSpecifier *spec = QGSpecifierAtIndexPath(self.specifiers, indexPath);
+    PSSpecifier *spec = [self qg_specifierForIndexPath:indexPath tableView:tableView];
     NSString *key = [self toggleKeyForGestureKey:[spec propertyForKey:@"gestureKey"]];
+    if (!key) key = [self toggleKeyForGestureKey:[self qg_gestureKeyForCell:cell]];
     if (!key) {
         // cell reuse: never leave a read-only switch on a normal link row
         if ([cell.accessoryView isKindOfClass:[UISwitch class]]) cell.accessoryView = nil;
@@ -220,9 +255,11 @@
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    PSSpecifier *spec = QGSpecifierAtIndexPath(self.specifiers, indexPath);
+    UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+    PSSpecifier *spec = [self qg_specifierForIndexPath:indexPath tableView:tableView];
     NSString *key = [spec propertyForKey:@"gestureKey"];
-    if (!key) {
+    if (!key.length) key = [self qg_gestureKeyForCell:cell];
+    if (!key.length) {
         [super tableView:tableView didSelectRowAtIndexPath:indexPath];
         return;
     }
@@ -234,10 +271,10 @@
         BOOL on = [QGPrefsConfig.shared.config[toggleKey] boolValue];
         QGPrefsConfig.shared.config[toggleKey] = @(!on);
         [QGPrefsConfig.shared save]; // darwin notify -> tweak refreshes overlay / probe flag
-        [spec setProperty:[self toggleSubtitleFor:toggleKey] forKey:@"subtitle"];
+        PSSpecifier *toggleSpec = [self qg_specifierForGestureKey:key] ?: spec;
+        [toggleSpec setProperty:[self toggleSubtitleFor:toggleKey] forKey:@"subtitle"];
         QGPROBE("%s toggle -> %d", toggleKey.UTF8String, (int)!on);
         // immediate visual feedback even if reloadRows reuses the cell
-        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
         if ([cell.accessoryView isKindOfClass:[UISwitch class]]) ((UISwitch *)cell.accessoryView).on = !on;
         [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
         return;

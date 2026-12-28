@@ -113,6 +113,19 @@ enum {
 - (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier specifier:(PSSpecifier *)specifier;
 @end
 
+// v0.3.40: read the specifier actually bound to a cell. Replaying the
+// specifier array by section/row (QGSpecifierAtIndexPath) breaks whenever
+// Preferences inserts or reorders a section, which made the last debug row
+// resolve to nil and fall through to the detail-class push.
+static inline PSSpecifier *QGCellSpecifier(UITableViewCell *cell) {
+    if (!cell) return nil;
+    @try {
+        id sp = [cell valueForKey:@"specifier"];
+        if ([sp isKindOfClass:[PSSpecifier class]]) return sp;
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+
 // slider row: title + live-value slider + long-press manual entry
 @interface QGSliderCell : PSTableCell
 @end
@@ -191,6 +204,12 @@ static inline UITableView *QGControllerTableView(UIViewController *vc) {
 
 @interface QGCornerListController : PSListController
 @property (nonatomic, copy) NSString *gestureKey;
+@end
+
+// v0.3.40: harmless detail class for row-selection toggle rows. PSLinkCell
+// needs a non-nil detail to stay selectable, but using a real settings
+// controller meant a missed gestureKey pushed the corner gesture editor.
+@interface QGToggleDetailController : PSListController
 @end
 
 @interface QGSegmentEditController : PSListController
