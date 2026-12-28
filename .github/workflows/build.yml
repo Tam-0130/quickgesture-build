@@ -59,3 +59,30 @@ jobs:
           name: quickgesture-roothide
           path: packages/*.deb
           if-no-files-found: error
+
+      - name: Publish deb to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          DEB=$(ls -t packages/com.quickgesture.tweak_*_iphoneos-arm64e.deb | head -1)
+          VERSION=$(grep '^Version:' control | awk '{print $2}')
+          TAG="v$VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DEB" --clobber
+          else
+            gh release create "$TAG" "$DEB" --title "QuickGesture $VERSION" --notes "Auto-built from $GITHUB_SHA"
+          fi
+
+      - name: Push deb to artifacts branch
+        run: |
+          DEB=$(ls -t packages/com.quickgesture.tweak_*_iphoneos-arm64e.deb | head -1)
+          cp "$DEB" /tmp/build.deb
+          DEB_NAME=$(basename "$DEB")
+          git config user.name "QuickGesture CI"
+          git config user.email "ci@local"
+          git checkout --orphan artifacts
+          git rm -rf . -q
+          cp /tmp/build.deb "$DEB_NAME"
+          git add -f "$DEB_NAME"
+          git commit -q -m "CI build $GITHUB_SHA"
+          git push -f origin HEAD:artifacts
