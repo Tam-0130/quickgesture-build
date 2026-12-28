@@ -1,0 +1,2756 @@
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import <sqlite3.h>
+#import <string.h>
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+// ============ runtime class declarations (no private headers available) ============
+
+@interface SBIconDockView : UIView
+@end
+@interface SBDockView : UIView
+@end
+@interface SCGestureOverlayWindow : UIWindow
+@end
+@interface KayokoOverlayWindow : UIWindow
+@end
+@interface SBFluidSwitcherGestureRecognizer : UIGestureRecognizer
+@end
+@interface SBGrabberGestureRecognizer : UIGestureRecognizer
+@end
+@interface SBMainSwitcherWindow : UIWindow
+@end
+@interface SBIconView : UIView
+@property (nonatomic, readonly, strong) id icon;      // SBIcon (iOS 17)
+@property (nonatomic, readonly, strong) id iconController;
+- (BOOL)qg_iconEditing;
+- (void)qg_iconPan:(UIPanGestureRecognizer *)gr;
+- (void)qg_fireIconSwipe;
+@end
+
+@interface SBMainWindow : UIWindow
+@end
+
+@interface FBSOpenApplicationService : NSObject
++ (id)sharedInstance;
+- (void)openApplication:(NSString *)identifier options:(NSDictionary *)options withTimeout:(double)timeout completion:(void (^)(NSError *_Nullable))completion;
+@end
+
+@interface LSApplicationProxy : NSObject
+@property (nonatomic, readonly, copy) NSString *applicationIdentifier;
+@property (nonatomic, readonly, copy) NSString *localizedName;
+@property (nonatomic, readonly, strong) UIImage *icon;
+@end
+
+@interface LSApplicationWorkspace : NSObject
++ (instancetype)defaultWorkspace;
+- (NSArray *)allInstalledApplications;
+@end
+
+@interface SBApplicationController : NSObject
++ (instancetype)sharedInstance;
+- (id)applicationWithBundleIdentifier:(NSString *)bid;
+@end
+
+@interface SBApplication : NSObject
+@property (nonatomic, readonly, copy) NSString *displayName;
+@end
+
+@interface SBIconModel : NSObject
++ (instancetype)sharedInstance;
+- (id)applicationIconForBundleIdentifier:(NSString *)bid;
+- (id)iconForDisplayIdentifier:(NSString *)did;
+@end
+
+@interface SBIconController : NSObject
++ (instancetype)sharedInstance;
+@property (nonatomic, readonly, strong) SBIconModel *model;
+@end
+
+// declare loose so guards can probe
+@interface SBIconThing : NSObject
+- (UIImage *)generateIconImage:(NSUInteger)format;
+@property (nonatomic, readonly, strong) UIImage *iconImage;
+@end
+
+static const char *QGTag = "qg_gestures_attached";
+
+#define QGLog(fmt, ...) NSLog(@"[QuickGesture] " fmt, ##__VA_ARGS__)
+
+#ifdef QG_DEBUG
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+static inline void QGUdpLog(const char *msg) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return;
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(8899);
+    addr.sin_addr.s_addr = inet_addr("10.8.8.5");
+    char buf[576];
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    snprintf(buf, sizeof(buf), "[%ld.%03d] %s", (long)tv.tv_sec, (int)(tv.tv_usec / 1000), msg);
+    sendto(fd, buf, strlen(buf), 0, (struct sockaddr *)&addr, sizeof(addr));
+    close(fd);
+}
+#define QGProbe(fmt, ...) do { \
+    char _qg_buf[512]; \
+    snprintf(_qg_buf, sizeof(_qg_buf), "qg-%s(%d): " fmt "\n", getprogname() ?: "proc", getpid(), ##__VA_ARGS__); \
+    QGUdpLog(_qg_buf); \
+} while (0)
+#else
+#define QGProbe(fmt, ...) do {} while (0)
+#endif
+
+#pragma mark - Action model
+
+@interface QGAction : NSObject
+@property (nonatomic, copy) NSString *type;   // app / shortcut / url / camera
+@property (nonatomic, copy) NSString *value;
+@property (nonatomic, copy) NSString *title;  // custom display name (optional)
+@property (nonatomic, copy) NSString *icon;   // custom SF Symbol name (optional)
++ (instancetype)fromDict:(NSDictionary *)d;
+- (NSDictionary *)toDict;
+- (NSString *)displayName;
+@end
+
+@implementation QGAction
++ (instancetype)fromDict:(NSDictionary *)d {
+    if (!d) return nil;
+    QGAction *a = [QGAction new];
+    a.type = d[@"type"] ?: @"app";
+    a.value = d[@"value"];
+    a.title = d[@"title"];
+    a.icon = d[@"icon"];
+    return a;
+}
+- (NSDictionary *)toDict {
+    return @{@"type": self.type ?: @"", @"value": self.value ?: @"", @"title": self.title ?: @"", @"icon": self.icon ?: @""};
+}
+- (NSString *)displayName {
+    if (self.title.length) return self.title;
+    if ([self.type isEqualToString:@"camera"]) {
+        return (@{@"photo": @"拍照", @"video": @"录像", @"audio": @"录音",
+                  @"switch": @"切换镜头", @"toggle": @"开关相机"}[self.value]) ?: @"隐私相机";
+    }
+    if ([self.type isEqualToString:@"app"]) {
+        Class c = objc_getClass("SBApplicationController");
+        if (c && [c respondsToSelector:@selector(sharedInstance)]) {
+            id app = [[(id)c sharedInstance] applicationWithBundleIdentifier:self.value];
+            if (app && [app respondsToSelector:@selector(displayName)]) return [(SBApplication *)app displayName] ?: self.value;
+        }
+    }
+    return self.value ?: @"?";
+}
+@end
+
+#pragma mark - Config
+
+@interface QGConfig : NSObject
+@property (nonatomic, strong) NSDictionary *root; // raw config dict
++ (instancetype)shared;
+- (void)reload;
+- (void)parseConfigJson:(NSString *)json;
+- (void)ensureFresh;
+- (NSArray<QGAction *> *)actionsForKey:(NSString *)key;       // dockUp/dockLeft/dockRight
+- (BOOL)gestureEnabledForKey:(NSString *)key;                  // v0.3.30 per-gesture switch (root[key].enabled)
+- (BOOL)masterEnabled;
+- (NSArray<NSDictionary *> *)segmentsForCorner:(NSString *)key; // cornerLeft/cornerRight -> [{percent, actions}]
+@end
+
+static NSString * const kPrefsBundleID = @"com.quickgesture.tweak";
+static NSString * const kDarwinName = @"com.quickgesture.tweak/prefschanged";
+
+@implementation QGConfig {
+    NSString *_lastRawJson;
+}
++ (instancetype)shared {
+    static QGConfig *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [QGConfig new]; [s reload]; });
+    return s;
+}
+// v0.3.5: defined in the SBMainWorkspace probe section
+static id g_wsTemplateSettings;
+static id QGMainSpringboardScene(void);
+static void QGPrewarmIcons(NSDictionary *root); // defined after QGExecutor
+static void QGScanLaunchAPIs(void); // defined after QGExecutor
+
+static void QGConfigReloaded(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    QGProbe("darwin prefschanged received");
+    dispatch_async(dispatch_get_main_queue(), ^{ [[QGConfig shared] reload]; });
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge void *)self,
+            QGConfigReloaded, (__bridge CFStringRef)kDarwinName, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+    }
+    return self;
+}
+- (void)reload {
+    CFPreferencesAppSynchronize((__bridge CFStringRef)kPrefsBundleID);
+    // v0.3.2: CFPreferences went permanently nil in SpringBoard after boot —
+    // prefer the direct plist read everywhere
+    NSString *json = [self readConfigFromFile];
+    if (!json.length) {
+        json = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("config"), (__bridge CFStringRef)kPrefsBundleID));
+    }
+    [self parseConfigJson:json];
+    QGLog(@"config reloaded: %@", self.root);
+    // v0.1.4: prewarm the in-memory icon cache for every configured app so the
+    // panel opens with all icons already in place (no visible pop-in)
+    // v0.1.6: delay 5s — off-main UIImage reads during early boot crashed
+    // SpringBoard (+[UIScreen mainScreen] threw inside imageWithContentsOfFile)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+        QGPrewarmIcons(self.root);
+    });
+}
+- (void)parseConfigJson:(NSString *)json {
+    _lastRawJson = json ?: @"";
+    if (json.length) {
+        NSData *data = [(NSString *)json dataUsingEncoding:NSUTF8StringEncoding];
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([obj isKindOfClass:[NSDictionary class]]) self.root = obj;
+    }
+    if (!self.root) self.root = @{};
+}
+// v0.3.0: probes showed "plist changed, reparsing" firing on EVERY dispatch —
+// [nil isEqualToString:] returns NO, so a nil CFPreferences read (cfprefsd
+// hiccup on the gesture thread) permanently poisoned the compare AND skipped
+// the parse (root froze at boot value until respring — the user's "config
+// needs a respring" bug).
+// v0.3.2: v0.3.1 probes proved the nil read is PERMANENT (every dispatch) —
+// cfprefsd no longer serves our domain inside SpringBoard after the ctor read
+// (jbroot domain mismatch suspected). Bypass cfprefsd entirely: read the
+// preference PLIST file directly — the prefs process flushes it in save().
+- (NSString *)readConfigFromFile {
+    // v0.3.3: the prefs process writes a plain JSON copy on every save (see
+    // QGPrefsConfig save) — prefer it over CFPreferences, which reads nil
+    NSData *d = [NSData dataWithContentsOfFile:@"/var/mobile/Library/QuickGesture/config.json"];
+    if (d.length) {
+        id root = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        if ([root isKindOfClass:[NSDictionary class]]) {
+            NSData *re = [NSJSONSerialization dataWithJSONObject:root options:0 error:nil];
+            if (re) return [[NSString alloc] initWithData:re encoding:NSUTF8StringEncoding];
+        }
+    }
+    // fall back to the preference plists (ctor-time CFPreferences may still work)
+    static NSString *cachedPath = nil;
+    NSArray *bases = cachedPath ? @[cachedPath] : @[@"/var/mobile/Library/Preferences/com.quickgesture.tweak.plist",
+                                                    @"/rootfs/private/var/mobile/Library/Preferences/com.quickgesture.tweak.plist",
+                                                    @"/var/jb/var/mobile/Library/Preferences/com.quickgesture.tweak.plist"];
+    for (NSString *p in bases) {
+        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:p];
+        NSString *json = [dict objectForKey:@"config"];
+        if (json.length) { cachedPath = p; return json; }
+    }
+    return nil;
+}
+- (void)ensureFresh {
+    NSString *json = [self readConfigFromFile];
+    if (!json.length) {
+        static double lastNilProbe = -999.0;
+        double n = CACurrentMediaTime();
+        if (n - lastNilProbe > 5.0) {
+            lastNilProbe = n;
+            QGProbe("config ensureFresh: no plist/config read, keep current root");
+        }
+        return;
+    }
+    if (![json isEqualToString:_lastRawJson ?: @""]) {
+        QGProbe("config ensureFresh: changed len=%lu, reparsing", (unsigned long)json.length);
+    }
+    [self parseConfigJson:json];
+}
+- (NSArray<QGAction *> *)actionsForKey:(NSString *)key {
+    [self ensureFresh];
+    id v = self.root[key];
+    if (![v isKindOfClass:[NSDictionary class]]) return @[];
+    id arr = v[@"actions"];
+    if (![arr isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *d in arr) { QGAction *a = [QGAction fromDict:d]; if (a) [out addObject:a]; }
+    return out;
+}
+// v0.3.13: master switch (prefs "启用"), default ON when unset
+- (BOOL)masterEnabled {
+    [self ensureFresh];
+    id v = self.root[@"enabled"];
+    return ![v isKindOfClass:[NSNumber class]] || [(NSNumber *)v boolValue];
+}
+// v0.3.30: per-gesture switch — root[key].enabled, default ON when unset
+- (BOOL)gestureEnabledForKey:(NSString *)key {
+    [self ensureFresh];
+    id v = self.root[key];
+    if (![v isKindOfClass:[NSDictionary class]]) return YES;
+    id en = v[@"enabled"];
+    return ![en isKindOfClass:[NSNumber class]] || [(NSNumber *)en boolValue];
+}
+- (NSArray<NSDictionary *> *)segmentsForCorner:(NSString *)key {
+    [self ensureFresh];
+    id v = self.root[key];
+    if (![v isKindOfClass:[NSDictionary class]]) return @[];
+    id segs = v[@"segments"];
+    if (![segs isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *s in segs) {
+        if (![s isKindOfClass:[NSDictionary class]]) continue;
+        if (![s[@"percent"] isKindOfClass:[NSNumber class]]) continue;
+        [out addObject:s];
+    }
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [b[@"percent"] compare:a[@"percent"]]; // desc
+    }];
+    return out;
+}
+@end
+
+#pragma mark - Executor
+
+// one-shot: dump URL-opening related methods to find a working openURL path
+static void QGDumpURLOpeners(void) {
+    static BOOL done = NO;
+    if (done) return;
+    done = YES;
+    for (NSString *cn in @[@"LSApplicationWorkspace", @"SBMainWorkspace", @"UIApplication", @"LAFoundation?", @"SBUIController"]) {
+        Class c = NSClassFromString(cn);
+        if (!c) { QGProbe("urlDump %s NO", cn.UTF8String); continue; }
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(c, &n);
+        unsigned int shown = 0;
+        for (unsigned int i = 0; i < n && shown < 20; i++) {
+            const char *nm = sel_getName(method_getName(ms[i]));
+            if (strcasestr(nm, "penURL") || strcasestr(nm, "penurl") ||
+                (strcasestr(nm, "pen") && strcasestr(nm, "RL"))) {
+                QGProbe("urlDump[%s]: %s", cn.UTF8String, nm);
+                shown++;
+            }
+        }
+        free(ms);
+    }
+}
+
+static void QGDumpHomeClasses(void) {
+    // v0.0.62: corner swipes sometimes trigger "go home" (app -> background).
+    // The grabber-tongue suppression only covers the SWITCHER path; the home
+    // path uses other classes/selectors we haven't identified yet. Dump the
+    // candidate method names once so we can pick the right veto point.
+    static double lastDump = -999.0;
+    double now = CACurrentMediaTime();
+    if (now - lastDump < 60.0) return;
+    lastDump = now;
+    for (NSString *cn in @[@"SBMainWorkspace", @"SBHomeScreenViewController",
+                           @"SBHomeGestureManager", @"SBFluidSwitcherGestureManager",
+                           @"SBGrabberTongue", @"SBMainSceneWindow",
+                           @"SBMainDisplaySystemGestureManager",
+                           @"SBSingleDisplaySystemGestureManager",
+                           @"SBMainScreenSystemGestureManager",
+                           @"SBSystemGestureManager"]) {
+        Class c = NSClassFromString(cn);
+        if (!c) { QGProbe("homeDump %s: class nil", cn.UTF8String); continue; }
+        QGProbe("homeDump %s: shouldBeginImpl=%d", cn.UTF8String,
+                (int)[c instancesRespondToSelector:@selector(gestureRecognizerShouldBegin:)]);
+        unsigned int count = 0;
+        Method *ms = class_copyMethodList(c, &count);
+        unsigned int shown = 0;
+        for (unsigned int i = 0; i < count && shown < 40; i++) {
+            const char *sel = sel_getName(method_getName(ms[i]));
+            if (strcasestr(sel, "ome") || strcasestr(sel, "eactivate") ||
+                strcasestr(sel, "esture") || strcasestr(sel, "ongue") ||
+                strcasestr(sel, "eveal") || strcasestr(sel, "epartment")) {
+                QGProbe("homeDump %s: %s", cn.UTF8String, sel);
+                shown++;
+            }
+        }
+        if (ms) free(ms);
+        QGProbe("homeDump %s: %u methods, %u shown", cn.UTF8String, count, shown);
+        // signature probe: exact arg types for the per-touch veto candidates,
+        // so the next hook round uses the correct ABI
+        for (NSString *selName in @[@"shouldSystemGestureReceiveTouchWithLocation:",
+                                    @"shouldSystemGestureReceiveTouchWithLocation:ignoringUCB:"]) {
+            SEL s = NSSelectorFromString(selName);
+            Method m = class_getInstanceMethod(c, s);
+            if (m) QGProbe("homeDump %s sig=%s", selName.UTF8String, method_getTypeEncoding(m));
+        }
+    }
+}
+
+@interface QGExecutor : NSObject
++ (void)executeAction:(QGAction *)action;
++ (void)openURL:(NSString *)urlString;
++ (void)launchApp:(NSString *)bundleID;
++ (void)launchAppViaFBS:(NSString *)bundleID;
++ (UIImage *)iconForAction:(QGAction *)action;
++ (UIImage *)memIconForKey:(NSString *)key;
++ (void)storeIcon:(UIImage *)img forKey:(NSString *)key;
+@end
+
+// prewarm the in-memory icon cache for every configured app (called from
+// QGConfig reload, runs off-main) so the panel opens with icons in place
+static void QGPrewarmIcons(NSDictionary *root) {
+    NSMutableSet *bids = [NSMutableSet set];
+    QGProbe("prewarm start");
+    for (NSString *k in root) {
+        id d = root[k];
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        id arr = d[@"actions"];
+        if (![arr isKindOfClass:[NSArray class]]) continue;
+        for (id a in arr) {
+            if (![a isKindOfClass:[NSDictionary class]]) continue;
+            if (![a[@"type"] isEqualToString:@"app"]) continue;
+            NSString *bid = a[@"value"];
+            if ([bid isKindOfClass:[NSString class]] && bid.length) [bids addObject:bid];
+        }
+        // v0.1.7: corner gestures store actions inside segments[] — warm those too
+        id segs = d[@"segments"];
+        if (![segs isKindOfClass:[NSArray class]]) continue;
+        for (id s in segs) {
+            if (![s isKindOfClass:[NSDictionary class]]) continue;
+            id sarr = s[@"actions"];
+            if (![sarr isKindOfClass:[NSArray class]]) continue;
+            for (id a in sarr) {
+                if (![a isKindOfClass:[NSDictionary class]]) continue;
+                if (![a[@"type"] isEqualToString:@"app"]) continue;
+                NSString *bid = a[@"value"];
+                if ([bid isKindOfClass:[NSString class]] && bid.length) [bids addObject:bid];
+            }
+        }
+    }
+    for (NSString *bid in bids) {
+        if ([QGExecutor memIconForKey:bid]) continue;
+        @try {
+            QGAction *act = [QGAction fromDict:@{@"type": @"app", @"value": bid}];
+            UIImage *img = [QGExecutor iconForAction:act];
+            if (img) [QGExecutor storeIcon:img forKey:bid];
+        } @catch (NSException *e) {
+            QGProbe("prewarm exception %s: %s", bid.UTF8String, e.name.UTF8String);
+        }
+    }
+    QGProbe("icon prewarm done for %lu bids", (unsigned long)bids.count);
+}
+
+// v0.2.0 runtime scan: find which class actually owns
+// activateApplication:fromIcon:... (SBMainWorkspace instance does NOT respond)
+static void QGScanLaunchAPIs(void) {
+    @try {
+        SEL target = sel_registerName("activateApplication:fromIcon:location:activationSettings:actions:");
+        unsigned int num = 0;
+        Class *classes = objc_copyClassList(&num);
+        int found = 0;
+        for (unsigned int i = 0; i < num && found < 6; i++) {
+            if (class_getInstanceMethod(classes[i], target)) {
+                Method m = class_getInstanceMethod(classes[i], target);
+                QGProbe("scan owner: %s enc=%s", class_getName(classes[i]), method_getTypeEncoding(m) ?: "?");
+                found++;
+            }
+        }
+        free(classes);
+        // dump SBMainWorkspace selectors containing "ctivate" for reference
+        Class ws = objc_getClass("SBMainWorkspace");
+        if (ws) {
+            unsigned int n = 0;
+            Method *ms = class_copyMethodList(ws, &n);
+            for (unsigned int i = 0; i < n && i < 500; i++) {
+                const char *nm = sel_getName(method_getName(ms[i]));
+                if (strstr(nm, "ctivate")) QGProbe("sbmw method: %s | %s", nm, method_getTypeEncoding(ms[i]) ?: "?");
+            }
+            free(ms);
+        }
+    } @catch (NSException *e) {
+        QGProbe("scan exception: %s", e.name.UTF8String);
+    }
+}
+
+static void QGHaptic(void); // defined below (corner dispatch section)
+
+// v0.1.3 launch throttle — see launchApp:
+static int g_fbsInFlight = 0;
+static NSString *g_pendingLaunchBid = nil;
+static double g_lastFbsFireTime = -999.0;
+
+// v0.2.5 ScreenCore alignment: the sc-launch probe hook captures the location
+// string and SBActivationSettings object ScreenCore actually passes; our Tier 0
+// reuses them (probe logs show passing nils makes the call a silent no-op)
+static id g_scTemplateLocation = nil;
+static id g_scTemplateSettings = nil;
+// v0.3.7: verify a settings object actually carries a windowScene. There is
+// NO windowScene getter on SBActivationSettings (v0.3.6 probes: every strategy
+// was wrongly rejected) — check the description text instead; the observed
+// good shape always prints "windowScene = <SBWindowScene ...>".
+static BOOL QGSettingsHasScene(id s) {
+    if (!s) return NO;
+    @try {
+        return [[s description] containsString:@"windowScene"];
+    } @catch (NSException *e) {
+        return NO;
+    }
+}
+// v0.3.11: find the SBActivationSetting enum value for windowScene and PERSIST
+// it — after one ScreenCore launch (ever) the value is on disk, so every future
+// boot constructs settings fresh at the first gesture without needing an SC
+// template (removes the once-per-boot FBS fallback)
+static NSInteger g_wsSceneSettingIdx = -2; // -2 = not loaded from disk yet
+static NSString * const kWsIdxPath = @"/var/mobile/Library/QuickGesture/activation_idx.txt";
+static NSInteger QGLoadPersistedIdx(void) {
+    if (g_wsSceneSettingIdx != -2) return g_wsSceneSettingIdx;
+    g_wsSceneSettingIdx = -1;
+    NSString *s = [NSString stringWithContentsOfFile:kWsIdxPath encoding:NSUTF8StringEncoding error:nil];
+    if (s.length) {
+        NSInteger v = s.integerValue;
+        if (v > 0) g_wsSceneSettingIdx = v;
+    }
+    return g_wsSceneSettingIdx;
+}
+static NSInteger QGFindWindowSceneSettingIdx(void) {
+    NSInteger cur = QGLoadPersistedIdx();
+    if (cur >= 0) return cur;
+    Class actCls = objc_getClass("SBActivationSettings");
+    if (!actCls) return -1;
+    id probe = g_scTemplateSettings ?: [[actCls alloc] init];
+    if (!probe) return -1;
+    SEL keyDesc = NSSelectorFromString(@"keyDescriptionForSetting:");
+    SEL getObj = NSSelectorFromString(@"objectForActivationSetting:");
+    Class swc = objc_getClass("SBWindowScene");
+    if (![probe respondsToSelector:keyDesc] && ![probe respondsToSelector:getObj]) return -1;
+    for (NSInteger n = 0; n < 128; n++) {
+        @try {
+            if ([probe respondsToSelector:keyDesc]) {
+                id k = ((id (*)(id, SEL, long))objc_msgSend)(probe, keyDesc, n);
+                if ([k isKindOfClass:[NSString class]] && [(NSString *)k isEqualToString:@"windowScene"]) {
+                    g_wsSceneSettingIdx = n;
+                    QGProbe("tier0 idx=%ld (seq key), persisted", (long)n);
+                    [[NSString stringWithFormat:@"%ld", (long)n] writeToFile:kWsIdxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    return n;
+                }
+            }
+            if ([probe respondsToSelector:getObj]) {
+                id v = ((id (*)(id, SEL, long))objc_msgSend)(probe, getObj, n);
+                if (v && swc && [v isKindOfClass:swc]) {
+                    g_wsSceneSettingIdx = n;
+                    QGProbe("tier0 idx=%ld (seq obj), persisted", (long)n);
+                    [[NSString stringWithFormat:@"%ld", (long)n] writeToFile:kWsIdxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    return n;
+                }
+            }
+        } @catch (NSException *e) { }
+    }
+    for (NSInteger b = 0; b < 62; b++) {
+        long bv = 1L << b;
+        @try {
+            if ([probe respondsToSelector:keyDesc]) {
+                id k = ((id (*)(id, SEL, long))objc_msgSend)(probe, keyDesc, bv);
+                if ([k isKindOfClass:[NSString class]] && [(NSString *)k isEqualToString:@"windowScene"]) {
+                    g_wsSceneSettingIdx = bv;
+                    QGProbe("tier0 idx=1<<%ld (bit key), persisted", (long)b);
+                    [[NSString stringWithFormat:@"%ld", (long)bv] writeToFile:kWsIdxPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    return bv;
+                }
+            }
+        } @catch (NSException *e) { }
+    }
+    QGProbe("tier0 idx not found (seq 0..127 + bits 1<<0..62)");
+    return -1;
+}
+
+// v0.1.4 in-memory icon cache — disk/iconsvc lookups happen once per app per
+// respring; panel opens afterwards are synchronous memory hits (no pop-in)
+static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
+
+@implementation QGExecutor
++ (UIImage *)memIconForKey:(NSString *)key {
+    if (!key.length) return nil;
+    @synchronized(g_iconMemCache) { return g_iconMemCache[key]; }
+}
++ (void)storeIcon:(UIImage *)img forKey:(NSString *)key {
+    if (!img || !key.length) return;
+    @synchronized(g_iconMemCache) {
+        if (!g_iconMemCache) g_iconMemCache = [NSMutableDictionary new];
+        g_iconMemCache[key] = img;
+    }
+}
++ (void)executeAction:(QGAction *)action {
+    if (!action) return;
+    if ([action.type isEqualToString:@"app"] && !action.value.length) {
+        QGProbe("exec skipped: app action has no bundleID configured");
+        QGLog(@"exec skipped: empty bundleID");
+        return;
+    }
+    QGProbe("exec type=%s value=%s", action.type.UTF8String ?: "?", action.value.UTF8String ?: "?");
+    QGLog(@"execute: %@ value=%@", action.type, action.value);
+    if ([action.type isEqualToString:@"app"]) {
+        [self launchApp:action.value];
+    } else if ([action.type isEqualToString:@"camera"]) {
+        [self runYsxj:action.value];
+    } else {
+        [self openURL:action.value];
+    }
+}
+// In-process direct call into ysxj (both tweaks live in SpringBoard; the
+// ysxj:// URL path dies at LaunchServices before ever reaching the hook —
+// see 隐私相机手势触发方案调研.md). Selectors verified against
+// AxsYinCameraRecorder.h; class+selector guards make a missing/renamed ysxj
+// a haptic-only no-op, never a crash.
++ (void)runYsxj:(NSString *)value {
+    static NSDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{@"photo": @"axs_yincamera_capturePhoto",
+                @"video": @"axs_yincamera_toggleVideo",
+                @"audio": @"axs_yincamera_toggleAudio",
+                @"switch": @"axs_yincamera_switchCamera",
+                @"toggle": @"axs_yincamera_toggleCamera"};
+    });
+    SEL sel = NSSelectorFromString(map[value] ?: @"axs_yincamera_toggleVideo");
+    Class rc = objc_getClass("AxsYinCameraRecorder");
+    if (!rc) {
+        QGProbe("ysxj skipped: AxsYinCameraRecorder not in process (not installed)");
+        QGHaptic();
+        return;
+    }
+    id rec = ((id (*)(id, SEL))objc_msgSend)(rc, @selector(axs_yincamera_sharedRecorder));
+    if (!rec || ![rec respondsToSelector:sel]) {
+        QGProbe("ysxj skipped: recorder=%p sel=%s unavailable", rec, sel_getName(sel));
+        QGHaptic();
+        return;
+    }
+    ((void (*)(id, SEL))objc_msgSend)(rec, sel);
+    QGProbe("ysxj fired: %s", value.UTF8String ?: "?");
+}
++ (void)launchApp:(NSString *)bundleID {
+    if (!bundleID.length) return;
+    QGProbe("launchApp enter %s inflight=%d", bundleID.UTF8String, g_fbsInFlight);
+    // v0.2.7: the v0.1.3 throttle (1.5s busy window + queue-latest + 1.7s
+    // re-fire timer) is REMOVED — probes showed FrontBoard serializes
+    // activations just fine (the 6-10s "delays" were completion-callback
+    // bookkeeping, not real launch latency), and ScreenCore fires requests
+    // straight through with zero throttling and stays smooth. Our queue
+    // version added REAL 1.5-1.7s delays under rapid switching.
+    // v0.3.5 Tier 0: ScreenCore replica. Probes proved SC launches by calling
+    // [SBUIController activateApplication:...] DIRECTLY in-process (no
+    // SBMainWorkspace handler, no FBS XPC) with
+    //   app=SBApplication icon=SBApplicationIcon location=@"SBIconLocationRoot"
+    //   settings=SBActivationSettings{windowScene=springboard scene} actions=nil
+    // v0.2.5's silent no-op was settings/icon being nil. Verify at 1.0s and
+    // fall back to FBS when nothing else is already launching.
+    @try {
+        Class ui1 = objc_getClass("SBUIController");
+        SEL sel5 = sel_registerName("activateApplication:fromIcon:location:activationSettings:actions:");
+        if (ui1 && [ui1 respondsToSelector:@selector(sharedInstance)]) {
+            id c1 = ((id (*)(id, SEL))objc_msgSend)(ui1, @selector(sharedInstance));
+            Class appCtl1 = objc_getClass("SBApplicationController");
+            id app1 = nil;
+            if (appCtl1 && [appCtl1 respondsToSelector:@selector(sharedInstance)]) {
+                id ctl1 = ((id (*)(id, SEL))objc_msgSend)(appCtl1, @selector(sharedInstance));
+                if ([ctl1 respondsToSelector:@selector(applicationWithBundleIdentifier:)])
+                    app1 = ((id (*)(id, SEL, NSString *))objc_msgSend)(ctl1, @selector(applicationWithBundleIdentifier:), bundleID);
+            }
+            id icon1 = nil;
+            Class iconCtl1 = objc_getClass("SBIconController");
+            if (iconCtl1 && [iconCtl1 respondsToSelector:@selector(sharedInstance)]) {
+                id ic1 = ((id (*)(id, SEL))objc_msgSend)(iconCtl1, @selector(sharedInstance));
+                if ([ic1 respondsToSelector:@selector(model)]) {
+                    id model1 = [(SBIconController *)ic1 model];
+                    if ([model1 respondsToSelector:@selector(applicationIconForBundleIdentifier:)])
+                        icon1 = ((id (*)(id, SEL, NSString *))objc_msgSend)(model1, @selector(applicationIconForBundleIdentifier:), bundleID);
+                    if (!icon1 && [model1 respondsToSelector:@selector(iconForDisplayIdentifier:)])
+                        icon1 = ((id (*)(id, SEL, NSString *))objc_msgSend)(model1, @selector(iconForDisplayIdentifier:), bundleID);
+                }
+            }
+            // v0.3.8: settings MUST carry windowScene (empty settings never
+            // launch). Real API per setm dump: setObject:forActivationSetting:
+            // keyed by the ActivationSetting enum; copyActivationSettings for
+            // cloning (NSCopying is NOT implemented).
+            id set1 = nil;
+            BOOL setOk = NO;
+            SEL setScene = NSSelectorFromString(@"setWindowScene:");
+            SEL setObjForSetting = NSSelectorFromString(@"setObject:forActivationSetting:");
+            id scene = QGMainSpringboardScene();
+            QGProbe("tier0 scene=%s", scene ? object_getClassName(scene) : "nil");
+            Class actCls = objc_getClass("SBActivationSettings");
+            // S0a: clone SC's proven template FIRST (v0.3.8 Filza case proved a
+            // clone carries windowScene and reaches the full launch chain)
+            if (actCls) {
+                id t = g_scTemplateSettings;
+                if (t && QGSettingsHasScene(t)) {
+                    SEL cas = NSSelectorFromString(@"copyActivationSettings");
+                    if ([t respondsToSelector:cas]) {
+                        id s = ((id (*)(id, SEL))objc_msgSend)(t, cas);
+                        if (QGSettingsHasScene(s)) { set1 = s; setOk = YES; QGProbe("tier0 settings cloned from SC template"); }
+                    }
+                }
+            }
+            if (scene && actCls && !setOk) {
+                // S0b: fresh construction with the discovered enum value
+                NSInteger idx = QGFindWindowSceneSettingIdx();
+                if (idx >= 0) {
+                    id s = [[actCls alloc] init];
+                    if (s && [s respondsToSelector:setObjForSetting]) {
+                        ((void (*)(id, SEL, id, long))objc_msgSend)(s, setObjForSetting, scene, idx);
+                        if (QGSettingsHasScene(s)) { set1 = s; setOk = YES; QGProbe("tier0 settings built idx=%ld", (long)idx); }
+                    }
+                }
+            }
+            // S1..S3: selector / KVC / BSMutableSettings attempts
+            for (int strat = 0; strat < 3 && !setOk && scene; strat++) {
+                id s = nil;
+                if (strat < 2 && actCls) {
+                    s = [[actCls alloc] init];
+                    if (strat == 0 && s && [s respondsToSelector:setScene])
+                        ((void (*)(id, SEL, id))objc_msgSend)(s, setScene, scene);
+                    if (strat == 1) {
+                        @try { [(id)s setValue:scene forKey:@"windowScene"]; } @catch (NSException *e) {}
+                    }
+                } else if (strat == 2) {
+                    Class bs = objc_getClass("BSMutableSettings");
+                    if (bs) {
+                        s = [[bs alloc] init];
+                        @try { [(id)s setValue:scene forKey:@"windowScene"]; } @catch (NSException *e) {}
+                    }
+                }
+                if (QGSettingsHasScene(s)) { set1 = s; setOk = YES; }
+            }
+            // S4: clone the FBS-request template (copyActivationSettings;
+            // NSCopying copyWithZone: is NOT implemented)
+            if (!setOk) {
+                id t = g_wsTemplateSettings;
+                if (t && QGSettingsHasScene(t)) {
+                    SEL cas = NSSelectorFromString(@"copyActivationSettings");
+                    if ([t respondsToSelector:cas]) {
+                        id s = ((id (*)(id, SEL))objc_msgSend)(t, cas);
+                        if (QGSettingsHasScene(s)) { set1 = s; setOk = YES; QGProbe("tier0 settings cloned from ws template"); }
+                    }
+                }
+            }
+            if (!setOk) {
+                // empty settings never launch — don't waste the 1s wait, go FBS now
+                QGProbe("tier0 settings unusable (scene=%s tmpl=%s), FBS", scene ? "ok" : "nil",
+                        (g_scTemplateSettings || g_wsTemplateSettings) ? "ok" : "nil");
+                [self launchAppViaFBS:bundleID];
+                return;
+            }
+            if (c1 && app1 && [c1 respondsToSelector:sel5]) {
+                QGProbe("launch tier0 SC-replica %s app=%s icon=%s set=%s", bundleID.UTF8String,
+                        app1 ? object_getClassName(app1) : "nil",
+                        icon1 ? object_getClassName(icon1) : "nil",
+                        set1 ? object_getClassName(set1) : "nil");
+                ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(c1, sel5, app1, icon1, @"SBIconLocationRoot", set1, nil);
+                // v0.3.9: NO FBS fallback — probes proved foregroundApplication
+                // is always nil in this build, so the old 1s check always fell
+                // back and double-launched (v0.3.8 Filza: tier0 launched AND
+                // FBS re-fired). Trust the call; ScreenCore has zero fallback.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    Class ws = objc_getClass("SBMainWorkspace");
+                    id wsi = ws && [ws respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(ws, @selector(sharedInstance)) : nil;
+                    NSString *fg = nil;
+                    if (wsi && [wsi respondsToSelector:@selector(foregroundApplication)]) {
+                        id fa = ((id (*)(id, SEL))objc_msgSend)(wsi, @selector(foregroundApplication));
+                        if (fa && [fa respondsToSelector:@selector(bundleIdentifier)])
+                            fg = [fa performSelector:@selector(bundleIdentifier)];
+                    }
+                    QGProbe("tier0 post 1s %s fg=%s (diagnostic)", bundleID.UTF8String, fg.UTF8String ?: "nil");
+                });
+                return;
+            }
+            QGProbe("tier0 unavailable: c=%s app=%s sel=%d", c1 ? "ok" : "nil", app1 ? "ok" : "nil",
+                    (int)(c1 && [c1 respondsToSelector:sel5]));
+        }
+    } @catch (NSException *e) {
+        QGProbe("tier0 exception: %s reason=%s", e.name.UTF8String, e.reason.UTF8String ?: "");
+    }
+    [self launchAppViaFBS:bundleID];
+}
++ (void)launchAppViaFBS:(NSString *)bundleID {
+    // tracker double-fires each swipe (two trackers, 33ms apart) and rapid
+    // re-triggers pile up — FrontBoard serializes activations (~1s each),
+    // so N requests = N seconds of "nothing happens, then apps burst open".
+    // Dropping a repeat request for the SAME app within 1.2s costs nothing
+    // legitimate (different apps, panel taps for other apps, normal pace all
+    // pass through untouched). Main-thread only, no lock needed.
+    static NSString *g_lastFbsBundle = nil;
+    static double g_lastFbsTime = -999.0;
+    double nowT = CACurrentMediaTime();
+    if (g_lastFbsBundle && [g_lastFbsBundle isEqualToString:bundleID] && (nowT - g_lastFbsTime) < 1.2) {
+        QGProbe("fbs debounce drop: %s within %.0fms of previous", bundleID.UTF8String, (nowT - g_lastFbsTime) * 1000.0);
+        return;
+    }
+    g_lastFbsBundle = bundleID;
+    g_lastFbsTime = nowT;
+    // Tier 1: FBSSystemService — the async XPC path Actra (working gesture
+    // plugin on THIS device) uses. Returns immediately, no ~10s block like
+    // LSApplicationWorkspace openApplicationWithBundleID:.
+    // Previous note blamed FBS for EXC_BREAKPOINT here, but Actra calls the
+    // same selectors daily on this device — retry with Actra's signatures.
+    Class fbssc = objc_getClass("FBSSystemService");
+    if (fbssc) {
+        id svc = [fbssc respondsToSelector:@selector(sharedService)] ? ((id (*)(id, SEL))objc_msgSend)(fbssc, @selector(sharedService)) : nil;
+        if (svc) {
+            SEL sel5 = @selector(openApplication:withOptions:originator:requestID:completion:);
+            SEL sel3 = @selector(openApplication:options:withResult:);
+            if ([svc respondsToSelector:sel3]) {
+                QGProbe("launch via FBSSystemService openApplication:options:withResult: %s", bundleID.UTF8String);
+                @try {
+                    double tFbs0 = CACurrentMediaTime();
+                    g_lastFbsFireTime = tFbs0;
+                    g_fbsInFlight++;
+                    // firing supersedes any queued request (current intent is newer)
+                    @synchronized(g_pendingLaunchBid) { g_pendingLaunchBid = nil; }
+                    ((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, sel3, bundleID, @{}, ^(NSError *err, BOOL ok) {
+                        g_fbsInFlight--;
+                        QGProbe("fbs3 result ok=%d err=%s dt=%.0fms inflight=%d", (int)ok, err ? [err.localizedDescription UTF8String] : "nil", (CACurrentMediaTime() - tFbs0) * 1000.0, g_fbsInFlight);
+                        NSString *pending = nil;
+                        @synchronized(g_pendingLaunchBid) { pending = g_pendingLaunchBid; g_pendingLaunchBid = nil; }
+                        if (pending.length) dispatch_async(dispatch_get_main_queue(), ^{ [QGExecutor launchApp:pending]; });
+                    });
+                    return;
+                } @catch (NSException *e) {
+                    g_fbsInFlight = 0;
+                    QGProbe("fbs3 exception: %s", e.name.UTF8String);
+                }
+            }
+            if ([svc respondsToSelector:sel5]) {
+                QGProbe("launch via FBSSystemService 5-arg: %s", bundleID.UTF8String);
+                @try {
+                    ((void (*)(id, SEL, id, id, id, id, id))objc_msgSend)(svc, sel5, bundleID, @{}, @"QuickGesture", [NSUUID UUID].UUIDString, ^(NSError *err) {
+                        QGProbe("fbs5 completion err=%s", err ? [err.localizedDescription UTF8String] : "nil");
+                    });
+                    return;
+                } @catch (NSException *e) {
+                    QGProbe("fbs5 exception: %s", e.name.UTF8String);
+                }
+            }
+            QGProbe("fbs svc present but no known selector: %s", bundleID.UTF8String);
+        }
+    }
+    // NOTE: FBS openApplication (public AND _openApplication) traps EXC_BREAKPOINT on
+    // this roothide device — FBS is permanently disabled here.
+    // Tier 2: SBMainWorkspace / SBApplication / SBUIController with SBApplication object
+    Class appCtl = objc_getClass("SBApplicationController");
+    id app = nil;
+    if (appCtl && [appCtl respondsToSelector:@selector(sharedInstance)]) {
+        id ctl = ((id (*)(id, SEL))objc_msgSend)(appCtl, @selector(sharedInstance));
+        if ([ctl respondsToSelector:@selector(applicationWithBundleIdentifier:)])
+            app = ((id (*)(id, SEL, NSString *))objc_msgSend)(ctl, @selector(applicationWithBundleIdentifier:), bundleID);
+    }
+    Class ws = objc_getClass("SBMainWorkspace");
+    QGProbe("tier2: app=%s ws=%s", app ? "YES" : "NO", ws ? "YES" : "NO");
+    if (app && ws) {
+        id wsi = [ws respondsToSelector:@selector(sharedInstance)] ? ((id (*)(id, SEL))objc_msgSend)(ws, @selector(sharedInstance)) : nil;
+        SEL sel = @selector(openApplication:options:withTimeout:completion:);
+        if (wsi && [wsi respondsToSelector:sel]) {
+            QGProbe("launch via SBMainWorkspace: %s", bundleID.UTF8String);
+            @try {
+                ((void (*)(id, SEL, id, id, double, id))objc_msgSend)(wsi, sel, app, @{}, 1.0, ^(NSError *err) {
+                    QGProbe("sbws result: %s", err ? [err.localizedDescription UTF8String] : "ok");
+                });
+                return;
+            } @catch (NSException *e) {
+                QGProbe("sbws exception: %s", e.name.UTF8String);
+            }
+        }
+        if (wsi && [wsi respondsToSelector:@selector(activateApplication:)]) {
+            QGProbe("launch via activateApplication: %s", bundleID.UTF8String);
+            @try {
+                ((void (*)(id, SEL, id))objc_msgSend)(wsi, @selector(activateApplication:), app);
+                return;
+            } @catch (NSException *e) {
+                QGProbe("activate exception: %s", e.name.UTF8String);
+            }
+        }
+        // SBUIController legacy launch fallback
+        Class uiCtl = objc_getClass("SBUIController");
+        if (uiCtl && [uiCtl respondsToSelector:@selector(sharedInstance)]) {
+            id uci = ((id (*)(id, SEL))objc_msgSend)(uiCtl, @selector(sharedInstance));
+            if (uci && [uci respondsToSelector:@selector(activateApplicationFromSwitcher:)]) {
+                QGProbe("launch via SBUIController: %s", bundleID.UTF8String);
+                @try {
+                    ((void (*)(id, SEL, id))objc_msgSend)(uci, @selector(activateApplicationFromSwitcher:), app);
+                    return;
+                } @catch (NSException *e) {
+                    QGProbe("sbui exception: %s", e.name.UTF8String);
+                }
+            }
+        }
+        // SBApplication direct launch fallbacks
+        if ([app respondsToSelector:@selector(launch)]) {
+            QGProbe("launch via SBApplication launch: %s", bundleID.UTF8String);
+            @try {
+                ((void (*)(id, SEL))objc_msgSend)(app, @selector(launch));
+                return;
+            } @catch (NSException *e) {
+                QGProbe("sbapp launch exception: %s", e.name.UTF8String);
+            }
+        }
+        if ([app respondsToSelector:@selector(launchSynchronously)]) {
+            QGProbe("launch via SBApplication launchSynchronously: %s", bundleID.UTF8String);
+            @try {
+                ((void (*)(id, SEL))objc_msgSend)(app, @selector(launchSynchronously));
+                return;
+            } @catch (NSException *e) {
+                QGProbe("sbapp launchSync exception: %s", e.name.UTF8String);
+            }
+        }
+    }
+    // LS openApplicationWithBundleID BLOCKS until the activation finishes (or
+    // times out ~10s), and FrontBoard serializes activations globally — a stuck
+    // activation queues every later launch behind it for 10-30s ("delayed
+    // sudden switches"). Two rules:
+    //  - same bundleID already in flight -> drop (double-fire guard)
+    //  - DIFFERENT bundleID in flight -> retry once after 800ms, so a rapid
+    //    sequence of gestures still reaches its target (v0.0.53: previously
+    //    every later launch was silently skipped)
+    static NSString *g_activeLaunch = nil;
+    @synchronized(g_activeLaunch) {
+        if (g_activeLaunch) {
+            if ([g_activeLaunch isEqualToString:bundleID]) {
+                QGProbe("launch skipped dup: %s already in flight", bundleID.UTF8String);
+                return;
+            }
+            QGProbe("launch queued: %s behind %s, retry 800ms", bundleID.UTF8String, g_activeLaunch.UTF8String);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [QGExecutor launchApp:bundleID];
+            });
+            return;
+        }
+        g_activeLaunch = bundleID;
+    }
+    // Tier 3: LSApplicationWorkspace — its XPC wait blocks the MAIN thread ~10s
+    // (that is the "screen frozen" delay). Call it on a background queue instead.
+    Class ls = objc_getClass("LSApplicationWorkspace");
+    if (ls) {
+        QGProbe("launch via LSApplicationWorkspace bg: %s", bundleID.UTF8String);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @try {
+                double t0 = CACurrentMediaTime() * 1000.0;
+                id lsi = [(id)ls defaultWorkspace];
+                double t1 = CACurrentMediaTime() * 1000.0;
+                if ([lsi respondsToSelector:@selector(openApplicationWithBundleID:)]) {
+                    BOOL ok = ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(lsi, @selector(openApplicationWithBundleID:), bundleID);
+                    double t2 = CACurrentMediaTime() * 1000.0;
+                    QGProbe("ls result=%d get=%.0fms call=%.0fms", ok, t1 - t0, t2 - t1);
+                }
+            } @catch (NSException *e) {
+                QGProbe("ls exception: %s", e.name.UTF8String);
+            } @finally {
+                @synchronized(g_activeLaunch) { g_activeLaunch = nil; }
+            }
+        });
+        return;
+    }
+    @synchronized(g_activeLaunch) { g_activeLaunch = nil; }
+    QGProbe("launch ALL TIERS FAILED: %s", bundleID.UTF8String);
+    QGLog(@"launch failed: %@", bundleID);
+}
++ (void)openURL:(NSString *)urlString {
+    if (!urlString.length) return;
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) { QGLog(@"bad url: %@", urlString); return; }
+    QGProbe("openURL: %s", urlString.UTF8String);
+    __block BOOL done = NO;
+    __block BOOL fell = NO;
+    UIApplication *app = [UIApplication sharedApplication];
+    void (^fallbacks)(void) = ^{
+        if (fell) return;
+        fell = YES;
+        QGProbe("openURL primary failed, trying fallbacks");
+        Class wsClass = objc_getClass("LSApplicationWorkspace");
+        id ws = wsClass && [wsClass respondsToSelector:@selector(defaultWorkspace)] ? ((id (*)(id, SEL))objc_msgSend)(wsClass, @selector(defaultWorkspace)) : nil;
+        if (ws && [ws respondsToSelector:@selector(openURL:)]) {
+            BOOL ok = ((BOOL (*)(id, SEL, NSURL *))objc_msgSend)(ws, @selector(openURL:), url);
+            QGProbe("fallback LSWorkspace openURL: %d", (int)ok);
+            if (ok) return;
+        }
+        // Spotlight-framework opener
+        if (ws && [ws respondsToSelector:@selector(_sf_openURL:withOptions:completionHandler:)]) {
+            @try {
+                ((void (*)(id, SEL, NSURL *, id, id))objc_msgSend)(ws, @selector(_sf_openURL:withOptions:completionHandler:), url, @{}, ^(BOOL ok) {
+                    QGProbe("fallback _sf_openURL done: %d", (int)ok);
+                });
+                QGProbe("fallback _sf_openURL fired (async)");
+                return;
+            } @catch (NSException *e) {
+                QGProbe("_sf_openURL exception: %s", e.name.UTF8String);
+            }
+        }
+        // generic LS URL workhorse
+        if (ws && [ws respondsToSelector:@selector(commonClientOpenURL:options:configuration:synchronous:completionHandler:)]) {
+            @try {
+                ((void (*)(id, SEL, NSURL *, id, id, BOOL, id))objc_msgSend)(ws, @selector(commonClientOpenURL:options:configuration:synchronous:completionHandler:), url, @{}, nil, NO, ^(id ok) {
+                    QGProbe("fallback commonClientOpenURL done");
+                });
+                QGProbe("fallback commonClientOpenURL fired (async)");
+                return;
+            } @catch (NSException *e) {
+                QGProbe("commonClientOpenURL exception: %s", e.name.UTF8String);
+            }
+        }
+        if ([url.scheme.lowercaseString isEqualToString:@"prefs"]) {
+            [self launchApp:@"com.apple.Preferences"];
+            QGProbe("fallback prefs: launched Settings app");
+            return;
+        }
+        QGDumpURLOpeners();
+        QGProbe("openURL ALL PATHS FAILED");
+    };
+    if ([app respondsToSelector:@selector(openURL:options:completionHandler:)]) {
+        [app openURL:url options:@{} completionHandler:^(BOOL ok) {
+            done = YES;
+            QGProbe("openURL done ok=%d", (int)ok);
+            if (!ok) fallbacks();
+        }];
+    } else if ([app respondsToSelector:@selector(openURL:)]) {
+        [app performSelector:@selector(openURL:) withObject:url];
+        done = YES;
+    } else {
+        fallbacks();
+        return;
+    }
+    // completion can take seconds or never arrive — don't wait forever
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!done) { QGProbe("openURL no callback after 3s"); fallbacks(); }
+    });
+}
++ (NSString *)jbAppPathForBundleID:(NSString *)bid {
+    // v0.0.81: roothide jb apps live in <jbroot>/Applications as <Name>.app;
+    // map CFBundleIdentifier -> app dir by reading Info.plists (pure IO,
+    // no LS/SB APIs). /var/jb is HIDDEN from SpringBoard by roothide —
+    // derive the real jbroot from this tweak's own loaded bundle path.
+    static NSMutableDictionary *map = nil;
+    if (!map) {
+        map = [NSMutableDictionary dictionary];
+        NSString *dy = [[NSBundle bundleForClass:[QGExecutor class]] bundlePath] ?: @"";
+        NSString *d1 = dy.stringByDeletingLastPathComponent;      // .../TweakInject
+        NSString *d2 = d1.stringByDeletingLastPathComponent;      // .../lib
+        NSString *d3 = d2.stringByDeletingLastPathComponent;      // .../usr
+        NSString *jbRoot = [d3.lastPathComponent isEqualToString:@"usr"] ? d3.stringByDeletingLastPathComponent : nil;
+        if (!jbRoot.length) jbRoot = @"/var/jb";
+        QGProbe("jb root derived: %s", jbRoot.UTF8String);
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSString *root in (NSArray *)@[[jbRoot stringByAppendingPathComponent:@"Applications"], @"/var/jb/Applications", [jbRoot stringByAppendingPathComponent:@"rootfs/Applications"]]) {
+            NSError *err = nil;
+            NSArray *entries = [fm contentsOfDirectoryAtPath:root error:&err];
+            if (!entries) {
+                QGProbe("jb scan %s failed: %s", root.UTF8String, err.localizedDescription.UTF8String ?: "?");
+                continue;
+            }
+            for (NSString *e in entries) {
+                if (![e hasSuffix:@".app"]) continue;
+                NSString *pl = [root stringByAppendingPathComponent:[e stringByAppendingPathComponent:@"Info.plist"]];
+                NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:pl];
+                NSString *b = info[@"CFBundleIdentifier"];
+                if ([b isKindOfClass:[NSString class]] && b.length && !map[b]) {
+                    map[b] = [root stringByAppendingPathComponent:e];
+                }
+            }
+        }
+        QGProbe("jb app map: %lu entries", (unsigned long)map.count);
+    }
+    return map[bid];
+}
+
+// v0.0.84: the private UIImage icon-services API that working tweaks
+// (e.g. NoBgAlbumAccess) use under roothide — argument types are unknown,
+// so invoke via NSInvocation built from the runtime signature and try a
+// small (format × scale) matrix. Type-correct by construction, no crash risk
+// from ABI guesses.
++ (UIImage *)iconFromIconServices:(NSString *)bid {
+    SEL sel = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
+    Method m = class_getClassMethod([UIImage class], sel);
+    if (!m) { QGProbe("iconsvc: selector missing"); return nil; }
+    NSMethodSignature *sig = [NSMethodSignature signatureWithObjCTypes:method_getTypeEncoding(m)];
+    if (sig.numberOfArguments < 4) { QGProbe("iconsvc: sig args=%lu", (unsigned long)sig.numberOfArguments); return nil; }
+    // prefer the sharpest result: format may be the size variant — try a wide
+    // range; scale descends first
+    for (int fmt = 0; fmt <= 8; fmt++) {
+        for (int sc = 3; sc >= 1; sc--) {
+            @try {
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setTarget:[UIImage class]];
+                [inv setSelector:sel];
+                [inv setArgument:&bid atIndex:2];
+                for (NSUInteger i = 3; i < sig.numberOfArguments && i < 5; i++) {
+                    const char *t = [sig getArgumentTypeAtIndex:i];
+                    char buf[32]; memset(buf, 0, sizeof(buf));
+                    switch (t[0]) {
+                        case 'd': { double v = (i == 4) ? (double)sc : (double)fmt; memcpy(buf, &v, sizeof(double)); break; }
+                        case 'f': { float v = (i == 4) ? (float)sc : (float)fmt; memcpy(buf, &v, sizeof(float)); break; }
+                        default: { long long v = (i == 4) ? (long long)sc : (long long)fmt; memcpy(buf, &v, sizeof(long long)); break; }
+                    }
+                    [inv setArgument:buf atIndex:i];
+                }
+                [inv invoke];
+                __unsafe_unretained id out = nil;
+                [inv getReturnValue:&out];
+                if ([out isKindOfClass:[UIImage class]]) {
+                    QGProbe("iconsvc: fmt=%d scale=%d OK size=%.0fx%.0f", fmt, sc, [(UIImage *)out size].width, [(UIImage *)out size].height);
+                    return out;
+                }
+            } @catch (__unused NSException *e) {}
+        }
+    }
+    QGProbe("iconsvc: no combo yielded an image");
+    return nil;
+}
+
++ (UIImage *)iconForAction:(QGAction *)action {
+    if (action.icon.length) {
+        UIImage *custom = [UIImage systemImageNamed:action.icon];
+        if (custom) return custom;
+        QGProbe("custom icon not found, falling back: %s", action.icon.UTF8String);
+    }
+    if ([action.type isEqualToString:@"camera"]) return [UIImage systemImageNamed:@"camera"];
+    if ([action.type isEqualToString:@"app"] && action.value.length) {
+        // v0.1.4 memory cache first — panel opens after the first are instant
+        UIImage *mem = [QGExecutor memIconForKey:action.value];
+        if (mem) return mem;
+        // v0.0.80 primary source: the icon cache written by the prefs bundle
+        // (Preferences CAN read app icons; SpringBoard's SB/LS routes return
+        // nil for jb apps on this device)
+        NSString *cachePath = [NSString stringWithFormat:@"/var/mobile/Library/QuickGesture/iconcache2/%@.png", action.value];
+        UIImage *cached = [UIImage imageWithContentsOfFile:cachePath];
+        if (cached) {
+            [QGExecutor storeIcon:cached forKey:action.value];
+            return cached;
+        }
+        // icon services API — works under roothide where every other route dies
+        UIImage *svcImg = [QGExecutor iconFromIconServices:action.value];
+        if (svcImg) {
+            [QGExecutor storeIcon:svcImg forKey:action.value];
+            NSData *png = UIImagePNGRepresentation(svcImg);
+            if (png) {
+                [[NSFileManager defaultManager] createDirectoryAtPath:cachePath.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+                [png writeToFile:cachePath atomically:YES];
+            }
+            return svcImg;
+        }
+        // jb apps: read the icon straight from /var/jb/Applications (pure IO)
+        NSString *jbPath = [QGExecutor jbAppPathForBundleID:action.value];
+        if (jbPath.length) {
+            id jinfo = [NSDictionary dictionaryWithContentsOfFile:[jbPath stringByAppendingPathComponent:@"Info.plist"]];
+            id ji1 = jinfo[@"CFBundleIcons"];
+            id jprim = [ji1 isKindOfClass:[NSDictionary class]] ? ji1[@"CFBundlePrimaryIcon"] : nil;
+            id jfiles = [jprim isKindOfClass:[NSDictionary class]] ? jprim[@"CFBundleIconFiles"] : nil;
+            NSMutableArray *jbases = [NSMutableArray array];
+            if ([jfiles isKindOfClass:[NSArray class]])
+                for (NSString *n in jfiles) if ([n isKindOfClass:[NSString class]]) [jbases addObject:n];
+            [jbases addObject:@"AppIcon60x60"];
+            for (NSString *base in jbases) {
+                for (NSString *s in (NSArray *)@[@"@3x", @"@2x", @""]) {
+                    NSString *p = [jbPath stringByAppendingPathComponent:[base stringByAppendingString:[s stringByAppendingString:@".png"]]];
+                    UIImage *img = [UIImage imageWithContentsOfFile:p];
+                    if (img) {
+                        NSData *png = UIImagePNGRepresentation(img);
+                        if (png) {
+                            [[NSFileManager defaultManager] createDirectoryAtPath:cachePath.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+                            [png writeToFile:cachePath atomically:YES];
+                        }
+                        QGProbe("app icon from jb disk: %s", p.lastPathComponent.UTF8String);
+                        return img;
+                    }
+                }
+            }
+            QGProbe("jb disk scan miss: %s", jbPath.UTF8String);
+        }
+        SBIconModel *model = [QGExecutor appIconModel];
+        id icon = nil;
+        if (model && [model respondsToSelector:@selector(applicationIconForBundleIdentifier:)])
+            icon = [model applicationIconForBundleIdentifier:action.value];
+        if (!icon && model && [model respondsToSelector:@selector(iconForDisplayIdentifier:)])
+            icon = [model iconForDisplayIdentifier:action.value];
+        UIImage *img = [QGExecutor imageFromIcon:icon];
+        if (img) return img;
+        // v0.0.74 fallback chain: SBIconModel can be nil (or miss the icon)
+        // inside the panel's overlay window context — try LSApplicationProxy
+        QGProbe("app icon via SBIconModel failed, model=%s trying LS proxy", model ? "YES" : "nil");
+        // SBApplicationController route — SpringBoard's own app registry,
+        // works where LSApplicationProxy is restricted
+        Class acc = objc_getClass("SBApplicationController");
+        if (acc && [acc respondsToSelector:@selector(sharedInstance)]) {
+            id shared = [(id)acc sharedInstance];
+            id sbapp = nil;
+            if ([shared respondsToSelector:@selector(applicationWithBundleIdentifier:)])
+                sbapp = [shared performSelector:@selector(applicationWithBundleIdentifier:) withObject:action.value];
+            if (!sbapp && [shared respondsToSelector:@selector(applicationWithDisplayIdentifier:)])
+                sbapp = [shared performSelector:@selector(applicationWithDisplayIdentifier:) withObject:action.value];
+            QGProbe("icon chain: sbapp=%s", sbapp ? "YES" : "nil");
+            if (sbapp && [sbapp respondsToSelector:@selector(icon)]) {
+                UIImage *img2 = [QGExecutor imageFromIcon:[sbapp performSelector:@selector(icon)]];
+                if (img2) return img2;
+            }
+        }
+        // LSApplicationProxy route (class method — the workspace route can
+        // return nil) + disk fallback with per-stage probes
+        Class lspx = objc_getClass("LSApplicationProxy");
+        id proxy = nil;
+        if (lspx && [(id)lspx respondsToSelector:@selector(applicationForBundleIdentifier:)])
+            proxy = [lspx performSelector:@selector(applicationForBundleIdentifier:) withObject:action.value];
+        QGProbe("icon chain: proxy=%s", proxy ? "YES" : "nil");
+        if (proxy && [proxy respondsToSelector:@selector(icon)]) {
+            @try {
+                UIImage *lsImg = [QGExecutor imageFromIcon:[proxy performSelector:@selector(icon)]];
+                if (lsImg) return lsImg;
+            } @catch (NSException *e) {
+                QGProbe("ls proxy icon threw: %s", e.name.UTF8String);
+            }
+        }
+        NSURL *appURL = proxy && [proxy respondsToSelector:@selector(applicationURL)] ? [proxy performSelector:@selector(applicationURL)] : nil;
+        NSString *appPath = nil;
+        if ([appURL isKindOfClass:[NSURL class]]) appPath = [(NSURL *)appURL path];
+        else if ([appURL isKindOfClass:[NSString class]]) appPath = (NSString *)appURL;
+        id info = proxy && [proxy respondsToSelector:@selector(infoDictionary)] ? [proxy performSelector:@selector(infoDictionary)] : nil;
+        NSMutableArray *bases = [NSMutableArray array];
+        if (info) {
+            id i1 = info[@"CFBundleIcons"];
+            id prim = [i1 isKindOfClass:[NSDictionary class]] ? i1[@"CFBundlePrimaryIcon"] : nil;
+            id files = [prim isKindOfClass:[NSDictionary class]] ? prim[@"CFBundleIconFiles"] : nil;
+            if ([files isKindOfClass:[NSArray class]])
+                for (NSString *n in files) if ([n isKindOfClass:[NSString class]]) [bases addObject:n];
+            if (!bases.count) [bases addObject:@"AppIcon60x60"];
+        }
+        QGProbe("icon disk: path=%s info=%s bases=%lu", appPath.UTF8String ?: "(nil)", info ? "YES" : "nil", (unsigned long)bases.count);
+        if (appPath.length && bases.count) {
+            for (NSString *base in bases) {
+                for (NSString *s in (NSArray *)@[@"@3x", @"@2x", @""]) {
+                    NSString *p = [appPath stringByAppendingPathComponent:[base stringByAppendingString:[s stringByAppendingString:@".png"]]];
+                    UIImage *img = [UIImage imageWithContentsOfFile:p];
+                    if (img) {
+                        QGProbe("app icon from disk: %s", p.lastPathComponent.UTF8String);
+                        return img;
+                    }
+                }
+            }
+            QGProbe("disk icon scan failed: %s", appPath.UTF8String);
+        }
+        QGProbe("app icon ALL paths failed: %s", action.value.UTF8String);
+    }
+    NSString *sym = [action.type isEqualToString:@"shortcut"] ? @"square.stack.3d.up" : @"arrow.up.forward.app";
+    return [UIImage systemImageNamed:sym];
+}
++ (SBIconModel *)appIconModel {
+    Class mc = objc_getClass("SBIconModel");
+    if (mc && [mc respondsToSelector:@selector(sharedInstance)]) return [(id)mc sharedInstance];
+    Class cc = objc_getClass("SBIconController");
+    if (cc && [cc respondsToSelector:@selector(sharedInstance)]) {
+        id ctrl = [(id)cc sharedInstance];
+        if (ctrl && [ctrl respondsToSelector:@selector(model)]) return (SBIconModel *)[ctrl model];
+    }
+    return nil;
+}
++ (UIImage *)imageFromIcon:(id)icon {
+    if (!icon) return nil;
+    // v0.0.75: iOS 17 diagnosis showed generateIconImage:0 returns nil and
+    // SBIconImage may not be a UIImage subclass. Probe formats + selectors;
+    // if everything fails, dump the icon's image-related methods once for
+    // ground truth.
+    if ([icon respondsToSelector:@selector(generateIconImage:)]) {
+        for (NSInteger f = 0; f <= 3; f++) {
+            @try {
+                id r = ((id (*)(id, SEL, long))objc_msgSend)(icon, @selector(generateIconImage:), (long)f);
+                if ([r isKindOfClass:[UIImage class]]) {
+                    QGProbe("genIcon fmt=%ld ok", (long)f);
+                    return (UIImage *)r;
+                }
+            } @catch (__unused NSException *e) {}
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    const char *imgSels[] = {"iconImage", "legacyIconImage", "thumbnailImage", "_iconImage", "image", "smallIconImage"};
+    for (int i = 0; i < 6; i++) {
+        SEL s = sel_registerName(imgSels[i]);
+        if ([icon respondsToSelector:s]) {
+            id r = [icon performSelector:s];
+            if ([r isKindOfClass:[UIImage class]]) {
+                QGProbe("icon img via %s", imgSels[i]);
+                return (UIImage *)r;
+            }
+        }
+    }
+#pragma clang diagnostic pop
+    static double lastDump = -999.0;
+    double nowD = CACurrentMediaTime();
+    if (nowD - lastDump > 60.0) {
+        lastDump = nowD;
+        Class c = [icon class];
+        unsigned int count = 0;
+        Method *ms = class_copyMethodList(c, &count);
+        for (unsigned int i = 0; i < count && i < 400; i++) {
+            const char *n = sel_getName(method_getName(ms[i]));
+            if (strcasestr(n, "mage") || strcasestr(n, "con")) QGProbe("icon %s has %s", class_getName(c), n);
+        }
+        if (ms) free(ms);
+    }
+    return nil;
+}
+@end
+
+#pragma mark - Panel
+
+// panel presents in its own overlay window (QGPanelManager.overlayWindow)
+
+@interface QGPanelButton : UIControl
+- (instancetype)initWithAction:(QGAction *)action iconSize:(CGFloat)iconSize;
+@end
+
+@interface QGPanelView : UIView <UIGestureRecognizerDelegate, UIScrollViewDelegate>
+- (instancetype)initWithActions:(NSArray<QGAction *> *)actions;
+@end
+
+@interface QGPanelManager : NSObject
++ (instancetype)shared;
+- (void)showWithActions:(NSArray<QGAction *> *)actions;
+- (void)dismissAnimated:(BOOL)animated;
+- (BOOL)panelVisible;
+@end
+
+@implementation QGPanelButton {
+    QGAction *_action;
+    UIImageView *_img;
+    UILabel *_lbl;
+}
+- (instancetype)initWithAction:(QGAction *)action iconSize:(CGFloat)iconSize {
+    CGFloat itemW = iconSize + 20, itemH = iconSize + 28;
+    self = [super initWithFrame:CGRectMake(0, 0, itemW, itemH)];
+    if (self) {
+        _action = action;
+        _img = [[UIImageView alloc] initWithFrame:CGRectMake(10, 5, iconSize, iconSize)];
+        _img.layer.cornerRadius = iconSize * 0.22;
+        _img.layer.masksToBounds = YES;
+        _img.contentMode = UIViewContentModeScaleAspectFit;
+        _img.tintColor = [UIColor whiteColor];
+        // sync memory-cache hit → icons appear with the panel, never pop in
+        // v0.3.25: custom SF Symbol icon takes priority — the app-icon memory
+        // cache must not bypass it (user report: 图标自定义失效)
+        UIImage *memImg = nil;
+        if (action.icon.length) memImg = [UIImage systemImageNamed:action.icon];
+        else if (action.value.length) memImg = [QGExecutor memIconForKey:action.value];
+        if (memImg) {
+            _img.image = memImg;
+        } else {
+            // v0.1.9 diagnostics: was the prewarm cache empty at panel time?
+            static double lastMissLog = -999.0;
+            double nowM = CACurrentMediaTime();
+            if (nowM - lastMissLog > 0.5) {
+                lastMissLog = nowM;
+                QGProbe("icon memmiss %s", action.value.UTF8String ?: "?");
+            }
+            _img.image = [UIImage systemImageNamed:@"square.grid.2x2"];
+            QGAction *captured = action;
+            UIImageView *imgRef = _img;
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                UIImage *icon = [QGExecutor iconForAction:captured];
+                if (icon) [QGExecutor storeIcon:icon forKey:captured.value];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (icon) imgRef.image = icon;
+                });
+            });
+        }
+        [self addSubview:_img];
+
+        _lbl = [[UILabel alloc] initWithFrame:CGRectMake(0, iconSize + 7, itemW, 16)];
+        _lbl.text = [action displayName];
+        _lbl.font = [UIFont systemFontOfSize:11];
+        _lbl.textColor = [UIColor whiteColor];
+        _lbl.textAlignment = NSTextAlignmentCenter;
+        _lbl.lineBreakMode = NSLineBreakByTruncatingTail;
+        [self addSubview:_lbl];
+
+        [self addTarget:self action:@selector(tapped) forControlEvents:UIControlEventTouchUpInside];
+    }
+    return self;
+}
+- (void)tapped {
+    QGProbe("panel button tapped: %s value=%s", _action.type.UTF8String ?: "?", _action.value.UTF8String ?: "?");
+    // v0.3.0: dismiss WITHOUT animation — the launch must not fire while the
+    // panel window (or its fade-out) is still on screen, otherwise the FBS
+    // transition runs without the native zoom origin (black start).
+    // v0.3.12: tier0 is now the direct SC-replica call and dismissAnimated:NO
+    // hides the window synchronously — the old 0.3s wait was a leftover
+    // safety margin; one runloop turn is enough (dock/corner fire instantly)
+    [[QGPanelManager shared] dismissAnimated:NO];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [QGExecutor executeAction:_action];
+    });
+}
+@end
+
+@implementation QGPanelView {
+    NSArray<QGAction *> *_actions;
+    UIVisualEffectView *_blur; // v0.0.88: invisible (alpha 0.02) full-screen catcher
+    UIView *_card;
+    UIVisualEffectView *_cardBlur; // v0.0.93: frosted-glass card underlay
+    UIScrollView *_pager;
+    UIPageControl *_dots;
+    NSInteger _perPage;
+    NSInteger _pageCount;
+    BOOL _outsideTouch;
+}
+// v0.0.72: bottom-sheet panel for one-handed use — floating card anchored to
+// the screen bottom, paged horizontally when actions exceed rows×cols.
+// Config keys in the root dict: panelRows (1-6, default 2),
+// panelHeight (pt, 0/auto = fits the row grid).
+- (instancetype)initWithActions:(NSArray<QGAction *> *)actions {
+    self = [super initWithFrame:[UIScreen mainScreen].bounds];
+    if (self) {
+        _actions = actions;
+        // v0.0.88: keep the UIVisualEffectView — the ONLY view class that
+        // empirically captured outside taps over apps (v0.0.86 probe: hitTest
+        // -> UIVisualEffectView -> dismissed; the plain-UIView catcher of
+        // 0.0.87 never got hit in-app) — but make it invisible: alpha 0.02
+        // sits just above the hitTest skip threshold (alpha <= 0.01), so it
+        // is imperceptible yet still touchable.
+        _blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        _blur.frame = self.bounds;
+        _blur.alpha = 0.02;
+        _blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self addSubview:_blur];
+        // v0.0.76: outside-dismiss via the plain responder chain. UIControl
+        // target-action (0.0.75) and UITapGestureRecognizer (≤0.0.74) both
+        // never fired for taps outside the card, while buttons inside the
+        // card worked — so drop all of that machinery: touches that begin
+        // outside the card and end without entering it dismiss the panel.
+        (void)0;
+
+        NSDictionary *root = [QGConfig shared].root;
+        NSInteger rowsCfg = [root[@"panelRows"] integerValue];
+        if (rowsCfg < 1 || rowsCfg > 6) rowsCfg = 2;
+        CGFloat heightCfg = [root[@"panelHeight"] doubleValue];
+        CGFloat iconCfg = [root[@"panelIconSize"] doubleValue];
+        if (iconCfg < 25 || iconCfg > 96) iconCfg = 64;
+
+        CGFloat scrW = [UIScreen mainScreen].bounds.size.width;
+        CGFloat scrH = [UIScreen mainScreen].bounds.size.height;
+        CGFloat itemW = iconCfg + 20, itemH = iconCfg + 28, gapX = 16, gapY = 12, pad = 18;
+        CGFloat cardW = scrW - 24;
+        NSInteger cols = (NSInteger)((cardW - 2 * pad + gapX) / (itemW + gapX));
+        if (cols < 1) cols = 1;
+        _perPage = rowsCfg * cols;
+        NSInteger count = actions.count;
+        _pageCount = (count + _perPage - 1) / _perPage;
+        if (_pageCount < 1) _pageCount = 1;
+        // the configured row count caps per-page capacity; when actions fill
+        // fewer rows (single-page case) the panel shrinks to fit them
+        NSInteger effRows = count < _perPage ? (count + cols - 1) / cols : rowsCfg;
+        if (effRows < 1) effRows = 1;
+        CGFloat dotsH = _pageCount > 1 ? 24 : 0;
+        CGFloat contentH = effRows * itemH + (effRows - 1) * gapY;
+        CGFloat cardH = heightCfg > 100 ? heightCfg : contentH + 2 * pad + dotsH;
+        if (cardH < contentH + pad + dotsH) cardH = contentH + pad + dotsH;
+        CGFloat bottomSafe = 28; // home-indicator zone
+
+        _card = [[UIView alloc] initWithFrame:CGRectMake(12, scrH - cardH - bottomSafe, cardW, cardH)];
+        // v0.0.93: frosted-glass card (the old full-screen blur style) — an
+        // unclipped container casts the white glow shadow, a corner-clipped
+        // dark blur underlay is the visible surface
+        _card.backgroundColor = nil;
+        _card.layer.cornerRadius = 26;
+        // v0.0.91: inverted-color rim — a white glow reads better around the
+        // dark card than a black shadow (invisible on dark app backgrounds)
+        _card.layer.shadowColor = [UIColor whiteColor].CGColor;
+        _card.layer.shadowOpacity = 0.55;
+        _card.layer.shadowRadius = 16;
+        _card.layer.shadowOffset = CGSizeMake(0, -2);
+        _card.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+        _cardBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        _cardBlur.frame = _card.bounds;
+        _cardBlur.layer.cornerRadius = 26;
+        _cardBlur.layer.masksToBounds = YES;
+        _cardBlur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [_card addSubview:_cardBlur];
+        [self addSubview:_card];
+
+        CGFloat pagerH = cardH - 2 * pad - dotsH;
+        CGFloat gridW = cols * itemW + (cols - 1) * gapX;
+        CGFloat originX = (cardW - gridW) / 2;
+        if (originX < pad) originX = pad;
+        _pager = [[UIScrollView alloc] initWithFrame:CGRectMake(0, pad, cardW, pagerH)];
+        _pager.pagingEnabled = _pageCount > 1;
+        _pager.scrollEnabled = _pageCount > 1;
+        _pager.showsHorizontalScrollIndicator = NO;
+        _pager.delegate = self;
+        _pager.contentSize = CGSizeMake(_pageCount * cardW, pagerH);
+        [_cardBlur.contentView addSubview:_pager];
+
+        for (NSInteger p = 0; p < _pageCount; p++) {
+            UIView *page = [[UIView alloc] initWithFrame:CGRectMake(p * cardW, 0, cardW, pagerH)];
+            NSInteger start = p * _perPage;
+            NSInteger end = MIN(start + _perPage, count);
+            for (NSInteger i = start; i < end; i++) {
+                QGPanelButton *b = [[QGPanelButton alloc] initWithAction:actions[i] iconSize:iconCfg];
+                NSInteger idx = i - start;
+                NSInteger r = idx / cols, c = idx % cols;
+                b.frame = CGRectMake(originX + c * (itemW + gapX), r * (itemH + gapY), itemW, itemH);
+                // v0.2.2: NO staggered fade-in — the 0.03s-per-button delay read
+                // as "icons loading one by one" (probes proved all icons were
+                // mem-cached; it was purely this animation)
+                b.alpha = 1;
+                [page addSubview:b];
+            }
+            [_pager addSubview:page];
+        }
+
+        if (_pageCount > 1) {
+            _dots = [[UIPageControl alloc] initWithFrame:CGRectMake(0, cardH - pad - dotsH + 2, cardW, dotsH - 4)];
+            _dots.numberOfPages = _pageCount;
+            _dots.currentPage = 0;
+            _dots.pageIndicatorTintColor = [UIColor colorWithWhite:1 alpha:0.3];
+            _dots.currentPageIndicatorTintColor = [UIColor whiteColor];
+            [_dots addTarget:self action:@selector(pageChanged:) forControlEvents:UIControlEventValueChanged];
+            [_cardBlur.contentView addSubview:_dots];
+        }
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    }
+    return self;
+}
+- (void)pageChanged:(UIPageControl *)pc {
+    [_pager setContentOffset:CGPointMake(pc.currentPage * _pager.frame.size.width, 0) animated:YES];
+}
+- (void)scrollViewDidEndDecelerating:(UIScrollView *)sv {
+    _dots.currentPage = (NSInteger)(sv.contentOffset.x / MAX(sv.frame.size.width, 1));
+}
+- (void)bgTapped:(id)sender {
+    QGProbe("panel bg tapped, dismissing");
+    [[QGPanelManager shared] dismissAnimated:YES];
+}
+// plain responder-chain dismissal (see init comment)
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:p withEvent:event];
+    static double lastHit = -999.0;
+    double nowH = CACurrentMediaTime();
+    if (nowH - lastHit > 1.0) {
+        lastHit = nowH;
+        QGProbe("panel hitTest p=%.0f,%.0f self=%.0fx%.0f -> %s", p.x, p.y, self.frame.size.width, self.frame.size.height, v ? class_getName(v.class) : "nil");
+    }
+    return v;
+}
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    [super touchesBegan:touches withEvent:event];
+    UITouch *t = touches.anyObject;
+    CGPoint p = [t locationInView:self];
+    _outsideTouch = ![_card pointInside:[_card convertPoint:p fromView:self] withEvent:nil];
+    if (_outsideTouch) QGProbe("panel outside touch began");
+}
+- (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event {
+    [super touchesEnded:touches withEvent:event];
+    if (_outsideTouch) {
+        QGProbe("panel outside touch ended -> dismiss");
+        _outsideTouch = NO;
+        [[QGPanelManager shared] dismissAnimated:YES];
+    }
+}
+- (void)touchesCancelled:(NSSet *)touches withEvent:(UIEvent *)event {
+    [super touchesCancelled:touches withEvent:event];
+    _outsideTouch = NO;
+}
+// p in window (screen) coords — YES when p misses the card
+- (BOOL)outsideCardScreenPoint:(CGPoint)p {
+    if (!_card) return YES;
+    CGRect cardF = [_card convertRect:_card.bounds toView:nil];
+    return !CGRectContainsPoint(cardF, p);
+}
+@end
+
+@implementation QGPanelManager {
+    QGPanelView *_panel;
+    UIWindow *_overlayWindow;
+}
+- (BOOL)panelVisible {
+    return _panel != nil;
+}
+- (UIView *)panelView {
+    return _panel;
+}
++ (instancetype)shared {
+    static QGPanelManager *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [QGPanelManager new]; });
+    return s;
+}
+- (UIWindow *)overlayWindow {
+    if (!_overlayWindow) {
+        // iOS 17: a UIWindow only renders when attached to a UIWindowScene —
+        // SpringBoard has one; fall back to plain init if not
+        UIWindowScene *scene = nil;
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if ([sc isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)sc; break; }
+        }
+        if (scene) {
+            _overlayWindow = [[UIWindow alloc] initWithWindowScene:scene];
+            QGProbe("panel own window with scene");
+        } else {
+            _overlayWindow = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+            QGProbe("panel own window NO scene");
+        }
+        _overlayWindow.frame = [UIScreen mainScreen].bounds;
+        _overlayWindow.windowLevel = CGFLOAT_MAX; // sit above third-party DOUBLE_MAX overlays (Kayoko) — ours is created later so it wins hit-test at equal level
+        _overlayWindow.backgroundColor = [UIColor clearColor];
+        _overlayWindow.userInteractionEnabled = YES;
+    }
+    _overlayWindow.hidden = NO;
+    return _overlayWindow;
+}
+- (void)showWithActions:(NSArray<QGAction *> *)actions {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        // v0.2.0 self-heal: boot-time prewarm may not have run (VPN-less early
+        // probes showed nothing) — fill any missing mem icons on every show
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            int miss = 0;
+            for (QGAction *a in actions) {
+                if (![a.type isEqualToString:@"app"] || !a.value.length) continue;
+                if ([QGExecutor memIconForKey:a.value]) continue;
+                miss++;
+                @try {
+                    UIImage *img = [QGExecutor iconForAction:a];
+                    if (img) [QGExecutor storeIcon:img forKey:a.value];
+                } @catch (NSException *e) {}
+            }
+            QGProbe("panel selfheal miss=%d", miss);
+        });
+        UIWindow *own = [self overlayWindow];
+        QGProbe("panel using own window scene=%d", (int)(own.windowScene != nil));
+        // window dump is diagnostic noise — once per 60s at most
+        static double lastWinDump = -999.0;
+        double nowWin = CACurrentMediaTime();
+        if (nowWin - lastWinDump > 60.0) {
+            lastWinDump = nowWin;
+            for (UIWindow *w in [UIApplication sharedApplication].windows)
+                QGProbe("win lvl=%.0f h=%d %s f=%.0f,%.0f %.0fx%.0f", w.windowLevel, (int)w.hidden, class_getName(w.class), w.frame.origin.x, w.frame.origin.y, w.frame.size.width, w.frame.size.height);
+        }
+        // v0.0.59: replace the panel WITHOUT hiding the window. The old
+        // dismissAnimated:NO path set _overlayWindow.hidden=YES right before
+        // the new panel was added — once two fires landed within one pass
+        // (double fire), every later show re-hid the window and the panel
+        // went permanently invisible (gesture only vibrated).
+        QGPanelView *old = _panel;
+        _panel = nil;
+        [old removeFromSuperview];
+        QGPanelView *panel = [[QGPanelView alloc] initWithActions:actions];
+        // v0.2.4: fly in from the bottom — start below the screen edge, spring
+        // up into place with a fade (replaces the flat 0.2s crossfade that felt
+        // stiff). transform must reset even on early completion to avoid
+        // leaving the panel offset for the next show.
+        panel.alpha = 0;
+        CGPoint finalCenter = panel.center;
+        panel.center = CGPointMake(finalCenter.x, own.bounds.size.height + panel.bounds.size.height);
+        _panel = panel;
+        [own addSubview:panel];
+        [UIView animateWithDuration:0.32
+                              delay:0
+             usingSpringWithDamping:0.78
+              initialSpringVelocity:1.2
+                            options:UIViewAnimationOptionCurveEaseOut
+                         animations:^{
+            panel.alpha = 1;
+            panel.center = finalCenter;
+        } completion:^(BOOL finished) {
+            panel.center = finalCenter;
+            QGProbe("panel shown alpha=%.1f winHidden=%d", panel.alpha, (int)own.hidden);
+        }];
+        // haptic
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
+        [gen impactOccurred];
+    });
+}
+- (void)dismissForOutsideTapAtPoint:(CGPoint)p {
+    QGPanelView *panel = _panel;
+    if (!panel) return;
+    if (![panel outsideCardScreenPoint:p]) return;
+    QGProbe("sendEvent outside tap (%.0f,%.0f) -> dismiss", p.x, p.y);
+    [self dismissAnimated:YES];
+}
+- (void)dismissAnimated:(BOOL)animated {
+    QGPanelView *panel = _panel;
+    _panel = nil;
+    if (!panel) return;
+    void (^remove)(void) = ^{
+        [panel removeFromSuperview];
+        // the overlay window covers the screen at level 1000000 — if it stays
+        // visible it swallows every touch after the panel closes (screen freeze)
+        // v0.0.59: only hide when no new panel took over — a late animated
+        // dismiss completion must not kill a freshly shown panel
+        if (_panel == nil) _overlayWindow.hidden = YES;
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.18 animations:^{ panel.alpha = 0; } completion:^(BOOL f) { remove(); }];
+    } else remove();
+}
+@end
+
+// v0.0.91: lock state — cache every isUILocked answer SpringBoard produces
+// (the direct sharedInstance/isUILocked call never suppressed anything: no
+// "suppressed: ui locked" probe ever fired while locked; if sharedInstance is
+// nil here we fall back to the cached answer)
+static BOOL QGLastIsUILocked = NO;
+%hook SBLockScreenManager
+- (BOOL)isUILocked {
+    BOOL r = %orig;
+    QGLastIsUILocked = r;
+    return r;
+}
+%end
+static BOOL QGUIsLocked(void) {
+    id lockMgr = [%c(SBLockScreenManager) sharedInstance];
+    if (lockMgr && [lockMgr respondsToSelector:@selector(isUILocked)]) {
+        BOOL r = ((BOOL (*)(id, SEL))objc_msgSend)(lockMgr, @selector(isUILocked));
+        QGLastIsUILocked = r;
+        return r;
+    }
+    return QGLastIsUILocked;
+}
+// v0.0.94: a panel left open must not surface on the lock screen after wake —
+// dismiss it the moment the device locks (lockstate fires on lock AND unlock;
+// dismissing on both is harmless since no panel survives the lock)
+static void QGLockStateCallback(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([[QGPanelManager shared] panelVisible]) {
+            QGProbe("lockstate -> dismiss panel");
+            [[QGPanelManager shared] dismissAnimated:NO];
+        }
+    });
+}
+__attribute__((constructor)) static void QGRegisterLockStateObserver(void) {
+    CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(),
+                                    NULL, QGLockStateCallback,
+                                    CFSTR("com.apple.springboard.lockstate"),
+                                    NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+}
+// v0.0.91: NC / app-switcher / control-center surfaces deliver their touches
+// to their own window (SBMainSwitcherWindow lvl=5 etc. — probe-proven) —
+// corner tracking must not even START there
+static BOOL QGOverlayTouchWindow(UIWindow *w) {
+    NSString *cn = NSStringFromClass(w.class);
+    return [cn containsString:@"Switcher"] || [cn containsString:@"ControlCenter"] || [cn containsString:@"CCUI"];
+}
+// v0.0.92: control center is hosted in SBControlCenterWindow (lvl 1080) —
+// hidden everywhere except while CC is open (probe-dumped), so window
+// visibility is a safe CC state test
+static BOOL QGControlCenterVisible(void) {
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w.hidden) continue;
+        NSString *cn = NSStringFromClass(w.class);
+        if ([cn containsString:@"ControlCenter"] || [cn containsString:@"CCUI"]) return YES;
+    }
+    return NO;
+}
+// v0.0.92 diagnostics: multitask and in-app foreground BOTH keep
+// SBMainSwitcherWindow unhidden (probe-dumped) — multitask gating dropped
+// (user: 先不做了)
+
+#pragma mark - Dispatch
+
+static void QGHaptic(void) {
+    UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    [gen impactOccurred];
+}
+
+// v0.0.60: dedupe is CORNER-ONLY (two tracking systems can both fire for one
+// swipe, 33-67ms apart in logs). Dock gestures have a single source and must
+// NOT touch this timestamp — a shared window swallowed corner triggers right
+// after a dock swipe.
+static double QGLastCornerActionTime = -999.0;
+static double QGLastCornerTouchBeganTime = -999.0;
+static BOOL QGCornerTouchActive(void); // defined below (touch tracking)
+static BOOL QGCornerRecentlyActive(void) {
+    return (CACurrentMediaTime() - QGLastCornerActionTime) < 0.12;
+}
+// veto window for system-gesture touch gating: covers tracked corner touches
+// AND the 0.5s after any corner-zone touch began (aborted/diagonal swipes
+// removed from tracking still must not hand the touch to the home gesture)
+static BOOL QGCornerVetoActive(void) {
+    return QGCornerTouchActive() ||
+           (CACurrentMediaTime() - QGLastCornerTouchBeganTime) < 0.5 ||
+           QGCornerRecentlyActive();
+}
+
+static void QGDispatchActions(NSArray<QGAction *> *actions) {
+    if (!actions.count) return;
+    // v0.0.91: lock screen must never trigger gestures
+    BOOL uiLocked = QGUIsLocked();
+    static double lastLockProbe = -999.0;
+    double nowLk = CACurrentMediaTime();
+    if (nowLk - lastLockProbe > 2.0) {
+        lastLockProbe = nowLk;
+        QGProbe("lockcheck direct=%d cached=%d", (int)uiLocked, (int)QGLastIsUILocked);
+    }
+    if (uiLocked) {
+        QGProbe("dispatch suppressed: ui locked");
+        return;
+    }
+    if (QGControlCenterVisible()) {
+        QGProbe("dispatch suppressed: control center visible");
+        return;
+    }
+    QGLastCornerActionTime = CACurrentMediaTime(); // dedupe window only
+    // v0.3.0: the 0.5s post-touch-began veto used to cover the launch
+    // transition too — dock launches (no veto) show the native zoom animation
+    // while corner launches were black (veto suppressed the transition hooks).
+    // The swipe is DONE at fire time, so expire the touch-began window now and
+    // let the launch transition run clean like a dock launch.
+    QGLastCornerTouchBeganTime = -999.0;
+    // v0.0.77: the panel is a SpringBoard-process window — while an app is
+    // foreground, iOS routes touches to the app process, so the panel can't
+    // be tapped there. Any gesture while the panel is open dismisses it.
+    if ([[QGPanelManager shared] panelVisible]) {
+        QGProbe("panel open -> dismiss on new gesture");
+        [[QGPanelManager shared] dismissAnimated:NO];
+    }
+    QGProbe("dispatch actions=%lu first=%s/%s", (unsigned long)actions.count,
+            [((QGAction *)actions.firstObject).type UTF8String] ?: "?",
+            [((QGAction *)actions.firstObject).value UTF8String] ?: "?");
+    QGHaptic();
+    if (actions.count == 1) {
+        [QGExecutor executeAction:actions.firstObject];
+    } else {
+        [[QGPanelManager shared] showWithActions:actions];
+    }
+}
+
+static void QGDispatchGestureKey(NSString *key) {
+    // v0.3.30: per-gesture switch (dockUp/dockLeft/dockRight/icon:<bid>)
+    if (![QGConfig.shared gestureEnabledForKey:key]) {
+        QGProbe("dispatch gesture %s disabled, skip", key.UTF8String ?: "?");
+        return;
+    }
+    NSArray *acts = [QGConfig.shared actionsForKey:key];
+    QGProbe("dispatch gesture %s actions=%lu", key.UTF8String ?: "?", (unsigned long)acts.count);
+    QGDispatchActions(acts);
+}
+
+static void QGDispatchCorner(NSString *key, CGFloat percent) {
+    // v0.3.30: per-gesture switch (cornerLeft/cornerRight)
+    if (![QGConfig.shared gestureEnabledForKey:key]) {
+        QGProbe("corner dispatch %s disabled, skip", key.UTF8String ?: "?");
+        return;
+    }
+    NSArray *segs = [QGConfig.shared segmentsForCorner:key];
+    NSMutableString *thr = [NSMutableString string];
+    for (NSDictionary *seg in segs) {
+        NSNumber *p = seg[@"percent"];
+        if (![p isKindOfClass:[NSNumber class]]) continue;
+        [thr appendFormat:@"%.0f%% ", p.doubleValue];
+    }
+    QGProbe("corner dispatch %s percent=%.1f segs=%lu thresholds=[%s]", key.UTF8String ?: "?", percent, (unsigned long)segs.count, thr.UTF8String);
+    for (NSDictionary *seg in segs) {
+        if (percent >= [seg[@"percent"] doubleValue]) {
+            id arr = seg[@"actions"];
+            if ([arr isKindOfClass:[NSArray class]]) {
+                NSMutableArray<QGAction *> *acts = [NSMutableArray array];
+                for (NSDictionary *d in arr) { QGAction *a = [QGAction fromDict:d]; if (a) [acts addObject:a]; }
+                QGDispatchActions(acts);
+            }
+            return;
+        }
+    }
+}
+
+#pragma mark - Corner gesture recognizer
+
+@interface QGCornerGesture : UIGestureRecognizer <UIGestureRecognizerDelegate>
+@end
+
+@implementation QGCornerGesture {
+    CGPoint _start;
+    CGFloat _maxUp;
+    UITouch *_tracked;
+    NSString *_cornerKey; // cornerLeft / cornerRight
+}
+- (instancetype)initWithCornerKey:(NSString *)key {
+    self = [super initWithTarget:nil action:nil];
+    if (self) {
+        _cornerKey = key;
+        self.cancelsTouchesInView = NO;
+        self.delaysTouchesBegan = NO;
+        self.delaysTouchesEnded = NO;
+        self.delegate = self;
+    }
+    return self;
+}
+// the system home-bar gesture steals the touch otherwise — allow both to track
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+- (BOOL)pointInRegion:(CGPoint)p bounds:(CGRect)f {
+    CGFloat w = f.size.width, h = f.size.height;
+    BOOL left = p.x < w * 0.25;
+    BOOL right = p.x > w * 0.75;
+    BOOL bottom = p.y > h * 0.72; // bottom strip, near the home bar corners
+    BOOL isLeftCorner = [_cornerKey isEqualToString:@"cornerLeft"];
+    return bottom && (isLeftCorner ? left : right);
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    UITouch *t = touches.anyObject;
+    CGPoint p = [t locationInView:self.view];
+    if (![self pointInRegion:p bounds:self.view.bounds]) {
+        [self ignoreTouch:t forEvent:event];
+        return;
+    }
+    if (_tracked == nil) {
+        _tracked = t;
+        _start = p;
+        _maxUp = 0;
+        QGProbe("corner began %s start=%.0f,%.0f", _cornerKey.UTF8String, p.x, p.y);
+    }
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (![touches containsObject:_tracked]) return;
+    CGPoint p = [_tracked locationInView:self.view];
+    CGFloat up = _start.y - p.y;
+    if (up > _maxUp) {
+        _maxUp = up;
+        if (((NSInteger)_maxUp) % 60 < 3) QGProbe("corner move %s up=%.0f", _cornerKey.UTF8String, _maxUp);
+    }
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (![touches containsObject:_tracked]) return;
+    CGPoint end = [_tracked locationInView:self.view];
+    _tracked = nil;
+    CGFloat h = self.view.bounds.size.height;
+    CGFloat dx = fabs(end.x - _start.x);
+    if (_maxUp >= 40 && dx < _maxUp * 0.8) {
+        CGFloat percent = _maxUp / h * 100.0;
+        QGLog(@"corner %@ triggered, swipe=%.1f%% (%.0fpt)", _cornerKey, percent, _maxUp);
+        QGProbe("corner fire %s max=%.0f dx=%.0f percent=%.1f", _cornerKey.UTF8String, _maxUp, dx, percent);
+        self.state = UIGestureRecognizerStateEnded;
+        NSString *key = _cornerKey;
+        dispatch_async(dispatch_get_main_queue(), ^{ QGDispatchCorner(key, percent); });
+    } else {
+        QGProbe("corner fail %s max=%.0f dx=%.0f", _cornerKey.UTF8String, _maxUp, dx);
+        self.state = UIGestureRecognizerStateFailed;
+    }
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if ([touches containsObject:_tracked]) {
+        _tracked = nil;
+        self.state = UIGestureRecognizerStateFailed;
+    }
+}
+- (void)reset {
+    [super reset];
+    _tracked = nil;
+    _maxUp = 0;
+}
+@end
+
+#pragma mark - Attachment helpers
+
+static void QGAttachDockGestures(UIView *dockView) {
+    if (objc_getAssociatedObject(dockView, QGTag)) return;
+    objc_setAssociatedObject(dockView, QGTag, @YES, OBJC_ASSOCIATION_RETAIN);
+    QGProbe("attach dock on %s frame=%.0f,%.0f,%.0f,%.0f", class_getName(dockView.class),
+            dockView.frame.origin.x, dockView.frame.origin.y, dockView.frame.size.width, dockView.frame.size.height);
+    QGLog(@"attach dock gestures on %@", dockView);
+    for (NSNumber *dirNum in @[@(UISwipeGestureRecognizerDirectionUp), @(UISwipeGestureRecognizerDirectionLeft), @(UISwipeGestureRecognizerDirectionRight)]) {
+        UISwipeGestureRecognizer *sw = [[UISwipeGestureRecognizer alloc] initWithTarget:dockView action:@selector(qg_dockSwipe:)];
+        sw.direction = (UISwipeGestureRecognizerDirection)dirNum.integerValue;
+        sw.numberOfTouchesRequired = 1;
+        [dockView addGestureRecognizer:sw];
+    }
+}
+
+// Corner gestures via sendEvent tracking — immune to recognizer competition
+// (system home-bar / ScreenCore gestures otherwise steal the touch after ~2pt)
+static NSMutableDictionary *QGCornerTouches; // NSString(touch ptr) -> @{key, x, y, max}
+
+static NSString *QGTouchKey(UITouch *t) {
+    return [NSString stringWithFormat:@"%p", t];
+}
+
+static BOOL QGCornerTouchActive(void) {
+    return QGCornerTouches.count > 0;
+}
+
+// v0.0.63: the "swipe up from home bar -> app goes background" gesture runs
+// through SBFluidSwitcherGestureManager's homeGestureBottomEdgeRecognizer.
+// Grabber-tongue suppression only covers the switcher path — short fast corner
+// swipes still hit the home path. Disable that recognizer while a corner touch
+// is tracked, restore shortly after.
+static UIGestureRecognizer *g_homeEdgeRec = nil;
+static void QGSetHomeEdgeRecognizerEnabled(BOOL enabled, const char *why) {
+    UIGestureRecognizer *r = g_homeEdgeRec;
+    if (![r isKindOfClass:[UIGestureRecognizer class]] || r.enabled == enabled) return;
+    r.enabled = enabled;
+    QGProbe("edge rec %s -> enabled=%d %s", why, (int)enabled, class_getName([r class]));
+}
+static void QGReenableHomeEdgeRecognizer(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        QGSetHomeEdgeRecognizerEnabled(YES, "corner done");
+    });
+}
+
+static void QGTrackCornerTouches(UIEvent *event) {
+    if (!QGCornerTouches) QGCornerTouches = [NSMutableDictionary new];
+    for (UITouch *t in [event allTouches]) {
+        NSString *tk = QGTouchKey(t);
+        UIWindow *w = t.window;
+        CGFloat W = w.bounds.size.width, H = w.bounds.size.height;
+        if (W < 100) continue;
+        CGPoint p = [t locationInView:w];
+        // v0.0.94: corner zone is user-configurable — height in pt from the
+        // bottom edge, side width as % of screen width per side
+        NSDictionary *cfgRoot = [QGConfig shared].root;
+        CGFloat zoneH = [cfgRoot[@"cornerZoneHeight"] doubleValue];
+        if (zoneH < 20 || zoneH > 300) zoneH = 50;
+        CGFloat zoneWPct = [cfgRoot[@"cornerZoneSide"] doubleValue];
+        if (zoneWPct < 5 || zoneWPct > 50) zoneWPct = 25;
+        BOOL left = p.x < W * zoneWPct / 100.0, right = p.x > W * (100.0 - zoneWPct) / 100.0, bottom = p.y > H - zoneH;
+        NSString *key = left ? @"cornerLeft" : (right ? @"cornerRight" : nil);
+        if (t.phase == UITouchPhaseBegan) {
+            // v0.0.91: touches on NC / app-switcher / control-center surfaces
+            // arrive in their own window — never track corners there, and
+            // never on the lock screen (user: 不要触发, not just defer)
+            if (QGOverlayTouchWindow(w) || QGUIsLocked() || QGControlCenterVisible()) continue;
+            if (key && bottom && [QGConfig shared].masterEnabled) { // v0.3.13 master switch
+                QGCornerTouches[tk] = @{@"key": key, @"x": @(p.x), @"y": @(p.y), @"max": @0.0};
+                QGProbe("corner began %s start=%.0f,%.0f win=%s", key.UTF8String, p.x, p.y, class_getName(w.class));
+                QGLastCornerTouchBeganTime = CACurrentMediaTime();
+                QGDumpHomeClasses();     // throttled: find the "go home" veto point
+                QGSetHomeEdgeRecognizerEnabled(NO, "corner began");
+            }
+        } else if (t.phase == UITouchPhaseMoved) {
+            NSDictionary *st = QGCornerTouches[tk];
+            if (!st) continue;
+            CGFloat up = [st[@"y"] doubleValue] - p.y;
+            CGFloat maxUp = MAX([st[@"max"] doubleValue], up);
+            CGFloat dx = fabs(p.x - [st[@"x"] doubleValue]);
+            // mid-gesture diagonal/horizontal drag is a fail: stop tracking it so
+            // it can't fire at the end, and so we don't keep logging stale moves
+            // (v0.0.53: previously tracked to the bitter end even after dx>up)
+            if (maxUp > 10 && dx > maxUp * 0.6) {
+                QGProbe("corner abort %s max=%.0f dx=%.0f", [st[@"key"] UTF8String], maxUp, dx);
+                [QGCornerTouches removeObjectForKey:tk];
+                QGReenableHomeEdgeRecognizer();
+                continue;
+            }
+            QGCornerTouches[tk] = @{@"key": st[@"key"], @"x": st[@"x"], @"y": st[@"y"], @"max": @(maxUp)};
+            if (((NSInteger)maxUp) % 60 < 3) QGProbe("corner move %s up=%.0f", [st[@"key"] UTF8String], maxUp);
+        } else if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) {
+            NSDictionary *st = QGCornerTouches[tk];
+            [QGCornerTouches removeObjectForKey:tk];
+            QGReenableHomeEdgeRecognizer();
+            if (!st) continue;
+            CGFloat maxUp = [st[@"max"] doubleValue];
+            CGFloat dx = fabs(p.x - [st[@"x"] doubleValue]);
+            // treat a mid-swipe cancellation (SC/home-bar steals the touch) as a
+            // trigger too, otherwise the distance is truncated below threshold
+            // corner swipes are vertical swipes started in the corner — reject drags
+            // that travel horizontally (diagonal false positives)
+            BOOL actionable = maxUp >= 40 && dx < maxUp * 0.6;
+            if (actionable) {
+                CGFloat percent = maxUp / H * 100.0;
+                QGProbe("corner fire %s max=%.0f dx=%.0f percent=%.1f phase=%d", [st[@"key"] UTF8String], maxUp, dx, percent, (int)t.phase);
+                NSString *k = st[@"key"];
+                dispatch_async(dispatch_get_main_queue(), ^{ QGDispatchCorner(k, percent); });
+            } else {
+                QGProbe("corner fail %s max=%.0f dx=%.0f phase=%d", [st[@"key"] UTF8String], maxUp, dx, (int)t.phase);
+            }
+        }
+    }
+}
+
+#pragma mark - Dock swipe handler category
+
+@implementation UIView (QuickGesture)
+- (void)qg_dockSwipe:(UISwipeGestureRecognizer *)gr {
+    NSString *key = nil;
+    switch (gr.direction) {
+        case UISwipeGestureRecognizerDirectionUp: key = @"dockUp"; break;
+        case UISwipeGestureRecognizerDirectionLeft: key = @"dockLeft"; break;
+        case UISwipeGestureRecognizerDirectionRight: key = @"dockRight"; break;
+        default: break;
+    }
+    if (key && ![QGConfig shared].masterEnabled) return; // v0.3.13 master switch
+    if (key) {
+        QGProbe("dock swipe fired: %s", key.UTF8String);
+        QGDispatchGestureKey(key);
+    }
+}
+@end
+
+#pragma mark - Hooks
+
+// iOS 16/17: dock is SBDockView (SBIconDockView is pre-16). Hook both for safety.
+%hook SBDockView
+- (void)layoutSubviews {
+    %orig;
+    QGAttachDockGestures((UIView *)self);
+}
+%end
+
+%hook SBIconDockView
+- (void)layoutSubviews {
+    %orig;
+    QGAttachDockGestures((UIView *)self);
+}
+%end
+
+// corner tracking on every SpringBoard window (SBWindow, SCGestureOverlayWindow, ...)
+%hook UIWindow
+- (void)sendEvent:(UIEvent *)event {
+    // track BEFORE %orig so the suppression state is ready when system
+    // gesture recognizers receive the same touch during %orig
+    if (event.allTouches.count) {
+        QGTrackCornerTouches(event);
+        // v0.0.83: routing truth — which window does each touch belong to?
+        static double lastWinProbe = -999.0;
+        double nowW = CACurrentMediaTime();
+        if (nowW - lastWinProbe > 2.0) {
+            lastWinProbe = nowW;
+            UITouch *t = event.allTouches.anyObject;
+            if (t && t.window)
+                QGProbe("sendEvent touch win=%s lvl=%.0f phase=%ld", class_getName(t.window.class), t.window.windowLevel, (long)t.phase);
+        }
+    }
+    %orig;
+    // v0.0.88: in-app outside-tap dismissal. Over a foreground app the touch
+    // is routed to the app's _UISystemGestureWindow and never hit-tests into
+    // our overlay (plain-view catcher empirically fails there), but sendEvent
+    // still sees it. t.view is valid post-delivery: skip touches that landed
+    // on the panel itself (the responder chain closes those on touch end, so
+    // taps-through to home-screen icons below are unaffected).
+    if (event.allTouches.count) {
+        QGPanelManager *pm = [QGPanelManager shared];
+        if (pm.panelVisible) {
+            for (UITouch *t in event.allTouches) {
+                if (t.phase != UITouchPhaseBegan) continue;
+                UIView *pv = pm.panelView;
+                if (t.view && pv && [t.view isDescendantOfView:pv]) continue;
+                [pm dismissForOutsideTapAtPoint:[t locationInView:t.window]];
+                break;
+            }
+        }
+    }
+    // v0.3.31: removed QGDumpGRAncestorsPost — a per-touch ancestor-chain +
+    // recognizer-list walk that ran on EVERY sendEvent, including through the
+    // respring/boot animation window. Pure diagnostics, no longer needed.
+}
+%end
+
+// v0.0.77: icon pan delegate — begins ONLY for a clear vertical up-swipe on
+// an icon WITH a configured gesture.
+//
+// v0.3.31 (critical): ALL three delegate gates + the touch-level capture now
+// require the icon to actually have configured actions. Without this the pan
+// began on EVERY icon (direction check only), locked out same-chain gestures
+// exclusively, and the touch capture force-failed every recognizer on the
+// chain — which killed ScreenCore's gestures and its debug toggle entirely
+// (confirmed by the Lite build, which has no corner hooks at all).
+// Unconfigured icons are now fully transparent to the system.
+@interface QGIconPanDelegate : NSObject <UIGestureRecognizerDelegate>
+@end
+@implementation QGIconPanDelegate
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr {
+    if (![QGConfig shared].masterEnabled) return NO; // v0.3.13 master switch
+    UIView *v = gr.view;
+    // jiggle mode: never begin — the icon drag gesture must stay free
+    if ([v respondsToSelector:@selector(qg_iconEditing)] && [(id)v qg_iconEditing]) return NO;
+    // v0.3.31: no configured actions on this icon → never begin, never compete
+    if (![v respondsToSelector:@selector(qg_iconConfigured)] || ![(id)v qg_iconConfigured]) return NO;
+    CGPoint t = [(UIPanGestureRecognizer *)gr translationInView:v];
+    // v0.3.27: humans cannot swipe perfectly vertical — accept up to ~45°
+    return t.y < -6 && fabs(t.x) < fabs(t.y);
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    // v0.3.31: exclusivity ONLY on icons with configured actions
+    UIView *v = gr.view;
+    if (![v respondsToSelector:@selector(qg_iconConfigured)] || ![(id)v qg_iconConfigured]) return YES;
+    return NO; // v0.0.95: block page swipe / icon drag once begun
+}
+// v0.3.26: the priority flip — system pan/swipe gestures must wait for ours
+// to fail. (Delegate form of requireGestureRecognizerToFail, applied per-touch.)
+// v0.3.31: only on icons with configured actions — otherwise this stalls every
+// third-party pan (ScreenCore) behind our pan's failure evaluation.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
+    UIView *v = gr.view;
+    if (![v respondsToSelector:@selector(qg_iconConfigured)] || ![(id)v qg_iconConfigured]) return NO;
+    const char *n = class_getName(other.class);
+    if (strstr(n, "Swipe") || strstr(n, "Pan")) return YES;
+    return NO;
+}
+@end
+static QGIconPanDelegate *qgIconPanDelegate;
+
+// v0.0.73: home-screen icon swipe-up gestures, per-app configured under the
+// config key "icon:<bundleIdentifier>" (edited in Prefs → 主屏图标手势).
+// v0.0.95: cancelsTouchesInView=YES — the vertical up-swipe on an icon is
+// ours: the home page swipe and icon drag get their touches cancelled once
+// the pan begins. Horizontal page swipes never begin our pan (delegate gate),
+// so normal paging is untouched.
+%hook SBIconView
+- (void)layoutSubviews {
+    %orig;
+    if (self.tag == 0x515147) return;
+    // dock icons: walk the superview chain for a Dock container (SBDockView)
+    // — more reliable than class ancestry on iOS 17
+    for (UIView *v = self; v; v = v.superview) {
+        if (strstr(class_getName(v.class), "Dock")) return;
+    }
+    self.tag = 0x515147;
+    if (!qgIconPanDelegate) qgIconPanDelegate = [QGIconPanDelegate new];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(qg_iconPan:)];
+    pan.cancelsTouchesInView = YES; // v0.0.95: block page swipe / icon drag for our swipes
+    pan.delegate = qgIconPanDelegate;
+    [self addGestureRecognizer:pan];
+}
+%new
+- (BOOL)qg_iconEditing {
+    id ic = [self respondsToSelector:@selector(iconController)] ? [(id)self iconController] : nil;
+    if (ic && [ic respondsToSelector:@selector(isEditing)]) return [(id)ic isEditing];
+    Class sc = objc_getClass("SBIconController");
+    id shared = sc && [sc respondsToSelector:@selector(sharedInstance)] ? [(id)sc sharedInstance] : nil;
+    if (shared && [shared respondsToSelector:@selector(isEditing)]) return [(id)shared isEditing];
+    return NO;
+}
+%new
+// v0.3.31: does THIS icon have a live gesture? (enabled + non-empty actions)
+// Cached on the view per touch session — touchesMoved evaluates it at ~60Hz,
+// and the bid resolve + config lookup must not run on every move event.
+- (BOOL)qg_iconConfigured {
+    for (UIView *v = self; v; v = v.superview) {
+        if (strstr(class_getName(v.class), "Dock")) return NO; // dock icons: own gestures
+    }
+    if ([self qg_iconEditing]) return NO;
+    id icon = [self respondsToSelector:@selector(icon)] ? [(id)self icon] : nil;
+    NSString *bid = nil;
+    if (icon) {
+        if ([icon respondsToSelector:@selector(applicationIdentifier)]) bid = [icon performSelector:@selector(applicationIdentifier)];
+        if (!bid.length && [icon respondsToSelector:@selector(applicationBundleID)]) bid = [icon performSelector:@selector(applicationBundleID)];
+        if (!bid.length) {
+            id app = [icon respondsToSelector:@selector(application)] ? [icon performSelector:@selector(application)] : nil;
+            if (app && [app respondsToSelector:@selector(applicationIdentifier)]) bid = [app performSelector:@selector(applicationIdentifier)];
+        }
+    }
+    if (!bid.length) return NO;
+    NSString *gKey = [NSString stringWithFormat:@"icon:%@", bid];
+    if (![[QGConfig shared] gestureEnabledForKey:gKey]) return NO;
+    return [[QGConfig shared] actionsForKey:gKey].count > 0;
+}
+%new
+// v0.3.27: shared fire path — dock check, bundleID resolve, execute
+- (void)qg_fireIconSwipe {
+    // dock icons are covered by the dock gestures — runtime check (the view
+    // may not be inside the dock yet at install time)
+    for (UIView *v = self; v; v = v.superview) {
+        if (strstr(class_getName(v.class), "Dock")) return;
+    }
+    if ([self qg_iconEditing]) return; // jiggle-mode drags must not fire actions
+    id icon = [self respondsToSelector:@selector(icon)] ? [(id)self icon] : nil;
+    NSString *bid = nil;
+    if (icon) {
+        if ([icon respondsToSelector:@selector(applicationIdentifier)]) bid = [icon performSelector:@selector(applicationIdentifier)];
+        if (!bid.length && [icon respondsToSelector:@selector(applicationBundleID)]) bid = [icon performSelector:@selector(applicationBundleID)];
+        if (!bid.length) {
+            id app = [icon respondsToSelector:@selector(application)] ? [icon performSelector:@selector(application)] : nil;
+            if (app && [app respondsToSelector:@selector(applicationIdentifier)]) bid = [app performSelector:@selector(applicationIdentifier)];
+        }
+    }
+    if (!bid.length) return; // folder/widget icons etc.
+    NSString *gKey = [NSString stringWithFormat:@"icon:%@", bid];
+    // v0.3.30: per-gesture switch (icon:<bid>)
+    if (![[QGConfig shared] gestureEnabledForKey:gKey]) {
+        QGProbe("icon gesture %s disabled, skip", gKey.UTF8String);
+        return;
+    }
+    NSArray<QGAction *> *actions = [[QGConfig shared] actionsForKey:gKey];
+    if (!actions.count) return;
+    QGProbe("icon gesture fired: %s actions=%lu", bid.UTF8String, (unsigned long)actions.count);
+    QGHaptic();
+    if (actions.count == 1) {
+        [QGExecutor executeAction:actions.firstObject];
+    } else {
+        [[QGPanelManager shared] showWithActions:actions];
+    }
+}
+%new
+- (void)qg_iconPan:(UIPanGestureRecognizer *)gr {
+    if (gr.state != UIGestureRecognizerStateEnded) return;
+    CGPoint t = [gr translationInView:self];
+    // v0.3.27: fire threshold matches the begin gate, ~45° tolerance
+    if (t.y > -10 || fabs(t.x) > fabs(t.y) * 1.2) return; // must be a clear up-swipe
+    [self qg_fireIconSwipe];
+}
+
+// v0.3.27 touch-level capture — the last resort against the page pan: gesture
+// competition is decided by begin-order, which a human swipe with horizontal
+// drift keeps losing. Capture the touch ON the icon view instead: as soon as
+// the finger shows clear upward intent (dy>10pt, dx < dy*1.2 ≈ 40°), force-
+// FAIL every competing recognizer on the icon and its host chain and track
+// the swipe to the touch's end ourselves. Our own pan path stays as the
+// primary route (it cancels touches on begin → touch tracking stops → no
+// double fire; when the touch path arms first, the pan is force-failed).
+static CGPoint qgIconTouchStart;
+static UITouch *qgIconTouch = nil;
+static BOOL qgIconSwipeArmed = NO;
+static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
+// NOTE: plain hooks (NOT %new) — SBIconView inherits UIView's touch methods,
+// hooking them keeps %orig alive so the normal tap-to-open chain is intact
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    qgIconSwipeArmed = NO;
+    qgIconTouch = touches.anyObject;
+    qgIconTouchStart = [qgIconTouch locationInView:self];
+    // v0.3.31: evaluate ONCE per touch — icons without configured actions are
+    // fully transparent (no force-failing of ScreenCore/system recognizers)
+    qgIconTouchConfigured = [self qg_iconConfigured];
+    %orig;
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    %orig;
+    UITouch *t = touches.anyObject;
+    if (t != qgIconTouch || !qgIconTouch || !qgIconTouchConfigured) return;
+    CGPoint p = [t locationInView:self];
+    CGFloat dy = qgIconTouchStart.y - p.y;
+    CGFloat dx = fabs(p.x - qgIconTouchStart.x);
+    if (!qgIconSwipeArmed && dy > 10 && dx < dy * 1.2) {
+        qgIconSwipeArmed = YES;
+        QGProbe("icon touch armed dy=%.0f dx=%.0f", dy, dx);
+    }
+    if (qgIconSwipeArmed) {
+        for (UIView *v = self; v; v = v.superview) {
+            for (UIGestureRecognizer *g in v.gestureRecognizers) {
+                if (g.state == UIGestureRecognizerStatePossible) g.state = UIGestureRecognizerStateFailed;
+            }
+        }
+    }
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    %orig;
+    UITouch *t = touches.anyObject;
+    BOOL fire = qgIconSwipeArmed && qgIconTouchConfigured && t == qgIconTouch;
+    qgIconSwipeArmed = NO;
+    qgIconTouch = nil;
+    qgIconTouchConfigured = NO;
+    if (!fire) return;
+    CGPoint p = [t locationInView:self];
+    CGFloat dy = qgIconTouchStart.y - p.y;
+    CGFloat dx = fabs(p.x - qgIconTouchStart.x);
+    if (dy > 10 && dx < dy * 1.2) [self qg_fireIconSwipe];
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    %orig;
+    // our pan began (cancelsTouchesInView) or another recognizer won — stop tracking
+    qgIconSwipeArmed = NO;
+    qgIconTouch = nil;
+    qgIconTouchConfigured = NO;
+}
+%end
+
+// suppress the app switcher while a corner swipe is in progress — otherwise a
+// long corner swipe opens both our action and the switcher
+%hook SBFluidSwitcherGestureRecognizer
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (QGCornerTouchActive()) {
+        QGProbe("suppress switcher (began)");
+        self.state = UIGestureRecognizerStateFailed;
+        return;
+    }
+    %orig;
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (QGCornerTouchActive()) {
+        self.state = UIGestureRecognizerStateFailed;
+        return;
+    }
+    %orig;
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (QGCornerTouchActive()) {
+        self.state = UIGestureRecognizerStateFailed;
+        return;
+    }
+    %orig;
+}
+%end
+
+// the switcher opens by revealing SBMainSwitcherWindow — block the reveal while
+// a corner touch is in progress (reveal happens mid-swipe, before our fire) or
+// within 500ms of a corner action
+%hook SBMainSwitcherWindow
+- (void)setHidden:(BOOL)hidden {
+    if (!hidden && QGCornerVetoActive()) {
+        QGProbe("suppress switcher window reveal cur_hidden=%d active=%d recent=%d", (int)self.hidden, (int)QGCornerTouchActive(), (int)QGCornerRecentlyActive());
+        return;
+    }
+    %orig;
+}
+%end
+
+// the switcher is driven by SBFluidSwitcherViewController's gesture manager —
+// drop its gesture events entirely while a corner touch is active or recent.
+// IMPORTANT: begin/update/end must be dropped symmetrically — dropping begin
+// but allowing end throws NSInternalInconsistencyException (safe mode)
+%hook SBFluidSwitcherViewController
+- (void)handleFluidSwitcherGestureManager:(id)manager didBeginGesture:(id)gesture {
+    if (QGCornerVetoActive()) {
+        QGProbe("suppress fluid switcher gesture begin");
+        return;
+    }
+    %orig;
+}
+- (void)handleFluidSwitcherGestureManager:(id)manager didUpdateGesture:(id)gesture {
+    if (QGCornerVetoActive()) {
+        QGProbe("suppress fluid switcher gesture update");
+        return;
+    }
+    %orig;
+}
+- (void)handleFluidSwitcherGestureManager:(id)manager didEndGesture:(id)gesture {
+    if (QGCornerVetoActive()) {
+        QGProbe("suppress fluid switcher gesture end");
+        return;
+    }
+    %orig;
+}
+%end
+
+// cut the switcher chain at its source — SBGrabberTongue's pull gesture feeds
+// SBFluidSwitcherGestureManager; suppressing here avoids inconsistent state
+%hook SBGrabberTongue
+- (void)_handlePullGesture:(id)gesture {
+    if (QGCornerVetoActive()) {
+        QGProbe("suppress grabber tongue pull");
+        return;
+    }
+    %orig;
+}
+- (void)_pullGestureEnded:(id)gesture {
+    if (QGCornerVetoActive()) {
+        QGProbe("suppress grabber tongue end");
+        return;
+    }
+    %orig;
+}
+%end
+
+%hook SBFluidSwitcherGestureManager
+// capture the edge recognizers so corner tracking can disable them
+// v0.0.65: VALIDATE isKindOfClass:UIGestureRecognizer — configureIndirect...
+// returned an SBMainDisplaySystemGestureManager, and setting .enabled on it
+// crashed SpringBoard into safe mode
+// v0.0.66: REMOVED the _setUpGestureRecognizers fallback — actively calling
+// configureIndirect... outside init trips an SBSystemGestureManager assertion
+// ("addGestureRecognizer:withType:") and crashes. Passive capture only.
+- (id)homeGestureBottomEdgeRecognizer {
+    id r = %orig;
+    if (r && [r isKindOfClass:[UIGestureRecognizer class]] && r != g_homeEdgeRec) {
+        g_homeEdgeRec = r;
+        QGProbe("captured homeGestureBottomEdgeRecognizer: %s", class_getName([r class]));
+    }
+    return r;
+}
+- (void)grabberTongueEndedPulling:(id)tongue withDistance:(double)distance andVelocity:(double)velocity andGesture:(id)gesture {
+    if (QGCornerVetoActive()) {
+        QGProbe("suppress tongue ended pulling d=%.0f v=%.0f", distance, velocity);
+        return;
+    }
+    %orig;
+}
+// v0.0.67: the "swipe up from home bar -> go home" gesture's delegate is this
+// manager (it implements the delegate callbacks). Veto edge/home pan
+// recognizers while a corner touch is tracked — stops the app from dropping
+// to the home screen BEFORE the gesture starts. Standard UIKit signature,
+// %orig guaranteed (shouldBeginImpl=1 in the dump).
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr {
+    if (QGCornerVetoActive() && [gr isKindOfClass:[UIPanGestureRecognizer class]]) {
+        const char *cn = class_getName([gr class]);
+        if (strcasestr(cn, "ome") || strcasestr(cn, "dge") || strcasestr(cn, "an")) {
+            QGProbe("veto shouldBegin %s", cn);
+            return NO;
+        }
+    }
+    return %orig;
+}
+%end
+
+// v0.0.68: the real veto point — the system gesture manager decides per-touch
+// whether the home-bar system gestures (go home / switcher) may receive it.
+// Signatures verified from runtime dump: B@0:8{CGPoint=dd} (+B for UCB variant).
+// While a corner touch is tracked (or just was), the system gesture gets
+// NOTHING — the touch belongs to QuickGesture.
+%hook SBMainDisplaySystemGestureManager
+- (BOOL)shouldSystemGestureReceiveTouchWithLocation:(CGPoint)location {
+    if (QGCornerVetoActive()) {
+        QGProbe("veto sys gesture touch (%.0f,%.0f)", location.x, location.y);
+        return NO;
+    }
+    return %orig;
+}
+- (BOOL)shouldSystemGestureReceiveTouchWithLocation:(CGPoint)location ignoringUCB:(BOOL)ucb {
+    if (QGCornerVetoActive()) {
+        QGProbe("veto sys gesture touch ucb (%.0f,%.0f)", location.x, location.y);
+        return NO;
+    }
+    return %orig;
+}
+%end
+
+// evidence: find the real switcher reveal path — log window mutations on
+// Switcher-named windows, plus any window revealed while a corner touch is active
+%hook UIWindow
+- (void)setHidden:(BOOL)hidden {
+    NSString *cn = NSStringFromClass(self.class);
+    BOOL isSwitcher = [cn containsString:@"Switcher"];
+    if (isSwitcher || (!hidden && QGCornerVetoActive())) {
+        QGProbe("win setHidden %s h=%d active=%d recent=%d", cn.UTF8String, (int)hidden, (int)QGCornerTouchActive(), (int)QGCornerRecentlyActive());
+    }
+    %orig;
+}
+- (void)setAlpha:(CGFloat)alpha {
+    NSString *cn = NSStringFromClass(self.class);
+    if ([cn containsString:@"Switcher"]) {
+        QGProbe("win setAlpha %s a=%.2f active=%d recent=%d", cn.UTF8String, alpha, (int)QGCornerTouchActive(), (int)QGCornerRecentlyActive());
+    }
+    %orig;
+}
+- (void)setFrame:(CGRect)frame {
+    NSString *cn = NSStringFromClass(self.class);
+    if ([cn containsString:@"Switcher"]) {
+        QGProbe("win setFrame %s y=%.0f h=%.0f active=%d recent=%d", cn.UTF8String, frame.origin.y, frame.size.height, (int)QGCornerTouchActive(), (int)QGCornerRecentlyActive());
+    }
+    %orig;
+}
+%end
+
+// iOS 17 home-bar gesture candidate — same suppression policy
+%hook SBGrabberGestureRecognizer
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (QGCornerTouchActive()) {
+        QGProbe("suppress grabber (began)");
+        self.state = UIGestureRecognizerStateFailed;
+        return;
+    }
+    %orig;
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (QGCornerTouchActive()) {
+        self.state = UIGestureRecognizerStateFailed;
+        return;
+    }
+    %orig;
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (QGCornerTouchActive()) {
+        self.state = UIGestureRecognizerStateFailed;
+        return;
+    }
+    %orig;
+}
+%end
+
+// ScreenCore / Kayoko overlay windows cover the screen and their recognizers
+// steal corner touches mid-swipe (touch cancelled ~2pt in). Let corners through.
+static BOOL QGPointInCornerRegion(CGPoint p, CGSize size) {
+    CGFloat W = size.width, H = size.height;
+    if (W < 100) return NO;
+    BOOL bottom = p.y > H - 50;
+    BOOL side = p.x < W * 0.25 || p.x > W * 0.75;
+    return bottom && side;
+}
+
+%hook SCGestureOverlayWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (QGPointInCornerRegion(point, self.bounds.size)) return nil;
+    return %orig;
+}
+%end
+
+%hook KayokoOverlayWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (QGPointInCornerRegion(point, self.bounds.size)) return nil;
+    return %orig;
+}
+%end
+
+// v0.1.4 diagnostic: dump SpringBoard's own launch options (icon taps) so we
+// can mimic them — FBS may throttle activations that lack UI-origin metadata
+%hook FBSSystemService
+- (void)openApplication:(NSString *)bundleID options:(NSDictionary *)options withResult:(id)result {
+    NSString *flat = [options.description stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+    QGProbe("sb-fbs launch %s opts=%s", bundleID.UTF8String ?: "?", flat.UTF8String ?: "nil");
+    %orig;
+}
+%end
+
+// v0.2.4 ground-truth probe: log the args ScreenCore actually passes to the
+// icon-tap launch entry (user triggers a ScreenCore gesture launch, we read
+// the probe log and align our Tier 0 call)
+// v0.2.5: also CAPTURE location + settings as templates for our Tier 0 call
+%hook SBUIController
+- (void)activateApplication:(id)application fromIcon:(id)icon location:(id)location activationSettings:(id)settings actions:(id)actions {
+    @try {
+        NSString *appId = nil;
+        if ([application respondsToSelector:@selector(bundleIdentifier)]) appId = [application performSelector:@selector(bundleIdentifier)];
+        else if ([application respondsToSelector:@selector(displayIdentifier)]) appId = [application performSelector:@selector(displayIdentifier)];
+        QGProbe("sc-launch app=%s(%s) icon=%s loc=%s settings=%s actions=%s",
+                appId.UTF8String ?: "?", application ? object_getClassName(application) : "nil",
+                icon ? object_getClassName(icon) : "nil",
+                location ? object_getClassName(location) : "nil",
+                settings ? object_getClassName(settings) : "nil",
+                actions ? object_getClassName(actions) : "nil");
+        // v0.3.2: resolve the CALLER — SpringBoard runs the arm64e slice, so
+        // the statically-analysed arm64 addresses don't apply. Map the return
+        // address into its image to get the exact launch call site offset.
+        {
+            void *ra = __builtin_return_address(0);
+            Dl_info info = {0};
+            if (ra && dladdr(ra, &info) && info.dli_fname) {
+                uintptr_t base = (uintptr_t)info.dli_fbase;
+                QGProbe("sc-launch caller img=%s ra_off=0x%llx", strrchr(info.dli_fname, '/') ? strrchr(info.dli_fname, '/') + 1 : info.dli_fname,
+                        (unsigned long long)((uintptr_t)ra - base));
+            }
+        }
+        if ([location isKindOfClass:[NSString class]])
+            QGProbe("sc-launch location value: %s", [location UTF8String]);
+        {
+            NSString *flat = [((NSDictionary *)settings).description stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            QGProbe("sc-launch settings: %s", flat.UTF8String ?: "nil");
+        }
+        if (location && !g_scTemplateLocation) g_scTemplateLocation = location;
+        if (settings && !g_scTemplateSettings) {
+            g_scTemplateSettings = settings;
+            // v0.3.11: discover the windowScene enum value NOW (probe against
+            // a template that actually carries the value) and persist it —
+            // future boots construct settings at ctor without any SC launch
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                NSInteger idx = QGFindWindowSceneSettingIdx();
+                QGProbe("sc-launch idx discovery result=%ld", (long)idx);
+            });
+        }
+    } @catch (NSException *e) {
+        QGProbe("sc-launch probe exception: %s", e.name.UTF8String);
+    }
+    %orig;
+}
+%end
+
+// v0.3.4: probe the three in-process launch handlers SBMainWorkspace exposes.
+// ScreenCore launches by calling one of these DIRECTLY inside the SpringBoard
+// process (its 0x57314 helper hooks all three statically), while our FBS Tier 1
+// pays an XPC hop + FrontBoard queue first. Log-only — %orig always runs — so
+// we can see the full native chain (icon taps, FBS launches, ScreenCore
+// launches) and which handler + args the fast path uses.
+static id g_wsTemplateSettings = nil;
+// v0.3.5: springboard's main SBWindowScene — feeds SBActivationSettings
+// setWindowScene: for the SC-replica Tier 0 launch
+static id QGMainSpringboardScene(void) {
+    Class swc = objc_getClass("SBWindowScene");
+    if (!swc) return nil;
+    @try {
+        id ui = [UIApplication sharedApplication];
+        if (!ui || ![ui respondsToSelector:@selector(connectedScenes)]) return nil;
+        for (id scene in [(UIApplication *)ui connectedScenes]) {
+            if ([scene isKindOfClass:swc]) return scene;
+        }
+    } @catch (NSException *e) {
+        QGProbe("scene probe exception: %s", e.name.UTF8String);
+    }
+    return nil;
+}
+
+static void QGProbeWsLaunch(const char *tag, id application, id options, id settings, id origin, void *ra) {
+    @try {
+        NSString *appId = nil;
+        if ([application respondsToSelector:@selector(bundleIdentifier)])
+            appId = [(SBApplication *)application performSelector:@selector(bundleIdentifier)];
+        else if (application && [application respondsToSelector:@selector(displayIdentifier)])
+            appId = [application performSelector:@selector(displayIdentifier)];
+        Dl_info info = {0};
+        const char *caller = "?";
+        unsigned long long raOff = 0;
+        if (ra && dladdr(ra, &info) && info.dli_fname) {
+            caller = strrchr(info.dli_fname, '/') ? strrchr(info.dli_fname, '/') + 1 : info.dli_fname;
+            raOff = (unsigned long long)((uintptr_t)ra - (uintptr_t)info.dli_fbase);
+        }
+        QGProbe("ws-%s app=%s(%s) opts=%s set=%s origin=%s caller=%s+0x%llx",
+                tag,
+                appId.UTF8String ?: "?",
+                application ? object_getClassName(application) : "nil",
+                options ? object_getClassName(options) : "nil",
+                settings ? object_getClassName(settings) : "nil",
+                origin ? ([origin isKindOfClass:[NSString class]] ? [(NSString *)origin UTF8String] : object_getClassName(origin)) : "nil",
+                caller, raOff);
+    } @catch (NSException *e) {
+        QGProbe("ws-probe exception: %s", e.name.UTF8String);
+    }
+}
+
+%hook SBMainWorkspace
+- (void)_handleOpenApplicationRequest:(id)application options:(id)options activationSettings:(id)settings origin:(id)origin withResult:(id)result {
+    QGProbeWsLaunch("open", application, options, settings, origin, __builtin_return_address(0));
+    // v0.3.5: keep a copy of the system-built SBActivationSettings as the
+    // Tier 0 fallback template (alloc/init route may not cover everything)
+    if (settings && !g_wsTemplateSettings) {
+        @try { g_wsTemplateSettings = [(id)settings copy]; } @catch (NSException *e) {}
+    }
+    %orig;
+}
+- (void)_handleTrustedOpenRequestForApplication:(id)application options:(id)options activationSettings:(id)settings origin:(id)origin withResult:(id)result {
+    QGProbeWsLaunch("trusted", application, options, settings, origin, __builtin_return_address(0));
+    %orig;
+}
+- (void)_handleUntrustedOpenRequestForApplication:(id)application options:(id)options activationSettings:(id)settings origin:(id)origin withResult:(id)result {
+    QGProbeWsLaunch("untrusted", application, options, settings, origin, __builtin_return_address(0));
+    %orig;
+}
+%end
+
+%ctor {
+    %init;
+    [QGConfig shared]; // warm up + register darwin observer
+    // v0.2.0: run the runtime scan twice — early probes are lost while the
+    // phone reconnects VPN right after respring (0.1.9: scan+prewarm all lost)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ QGScanLaunchAPIs(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ QGScanLaunchAPIs(); });
+    // v0.2.1: boot-time icon prewarm must run LATE — off-main UIImage calls
+    // throw during early boot (+5s failed silently, +31s proven safe). This
+    // kills the remaining first-panel-open stagger (self-heal is the backstop).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(45 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ QGPrewarmIcons([QGConfig shared].root); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ QGPrewarmIcons([QGConfig shared].root); });
+    QGProbe("ctor: loaded, SBDockView=%s SBIconDockView=%s SBWindow=%s fluidSwitcher=%s grabber=%s msWin=%s msVC=%s fsVC=%s",
+            NSClassFromString(@"SBDockView") ? "YES" : "NO",
+            NSClassFromString(@"SBIconDockView") ? "YES" : "NO",
+            NSClassFromString(@"SBWindow") ? "YES" : "NO",
+            NSClassFromString(@"SBFluidSwitcherGestureRecognizer") ? "YES" : "NO",
+            NSClassFromString(@"SBGrabberGestureRecognizer") ? "YES" : "NO",
+            NSClassFromString(@"SBMainSwitcherWindow") ? "YES" : "NO",
+            NSClassFromString(@"SBMainSwitcherViewController") ? "YES" : "NO",
+            NSClassFromString(@"SBFluidSwitcherViewController") ? "YES" : "NO");
+    // dump real window/view class names after SpringBoard settles
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            QGProbe("win: %s %.0fx%.0f", class_getName(w.class), w.bounds.size.width, w.bounds.size.height);
+            for (UIView *v in w.subviews)
+                QGProbe("  L1: %s", class_getName(v.class));
+        }
+        QGProbe("scan: SBIconDockView=%s SBDockView=%s SBStackView=%s",
+                NSClassFromString(@"SBIconDockView") ? "YES" : "NO",
+                NSClassFromString(@"SBDockView") ? "YES" : "NO",
+                NSClassFromString(@"SBStackView") ? "YES" : "NO");
+        // dump SBMainWorkspace launch-related instance methods once
+        Class ws = objc_getClass("SBMainWorkspace");
+        id wsi = ws && class_getClassMethod(ws, @selector(sharedInstance)) ? ((id (*)(id, SEL))objc_msgSend)(ws, @selector(sharedInstance)) : nil;
+        if (wsi) {
+            unsigned int n = 0;
+            Method *ms = class_copyMethodList([wsi class], &n);
+            for (unsigned int i = 0; i < n && i < 40; i++) {
+                const char *nm = sel_getName(method_getName(ms[i]));
+                if (strstr(nm, "pen") || strstr(nm, "ctivat") || strstr(nm, "aunch"))
+                    QGProbe("sbws method: %s", nm);
+            }
+            free(ms);
+        } else {
+            QGProbe("sbws dump: no sharedInstance");
+        }
+    });
+    QGLog(@"loaded");
+}

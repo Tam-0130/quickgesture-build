@@ -1,0 +1,9 @@
+Package: com.quickgesture.tweak
+Name: QuickGesture
+Version: 0.3.31
+Architecture: iphoneos-arm
+Description: Corner and dock quick gestures (roothide)
+Maintainer: QuickGesture
+Author: QuickGesture
+Section: Tweaks
+Depends: mobilesubstrate

@@ -1,0 +1,40 @@
+name: Build QuickGesture (roothide)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install roothide/theos
+        run: |
+          git clone --recursive https://github.com/roothide/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+
+      - name: Install iPhoneOS16.5.sdk
+        run: |
+          "$HOME/theos/bin/install-sdk" iPhoneOS16.5
+
+      - name: Install ldid
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -fsSL -o "$HOME/bin/ldid" https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_arm64
+          chmod +x "$HOME/bin/ldid"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Build package
+        run: |
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickgesture-roothide
+          path: packages/*.deb
+          if-no-files-found: error

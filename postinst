@@ -1,0 +1,10 @@
+#!/bin/sh
+# Fix directory permissions after dpkg/Filza extraction: the installer resets
+# bundle dirs to 700 which mobile Preferences cannot traverse -> "error
+# loading the preference bundle". Force world-readable recursively.
+JBR=/var/jb
+[ -d "$JBR" ] || JBR=""
+chmod -R a+rX "$JBR/Library/PreferenceBundles/QuickGesturePrefs.bundle" 2>/dev/null
+chmod -R a+rX "$JBR/Library/PreferenceLoader/Preferences" 2>/dev/null
+chmod -R a+rX "$JBR/Library/MobileSubstrate/DynamicLibraries/QuickGesture.dylib" 2>/dev/null
+exit 0
