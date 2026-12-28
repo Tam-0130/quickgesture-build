@@ -40,7 +40,25 @@ jobs:
         # QG_DEBUG=1 keeps all UDP probes compiled in; they are runtime-gated by
         # the "debugProbe" switch in the settings page (off by default).
         run: |
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip QG_DEBUG=1
+          set -o pipefail
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip QG_DEBUG=1 2>&1 | tee /tmp/qg-build.log
+
+      - name: Report compile errors
+        if: failure()
+        run: |
+          if [ -f /tmp/qg-build.log ]; then
+            grep -E "error:|Error [0-9]+|clang: |ld: |make\[" /tmp/qg-build.log | head -40 | while IFS= read -r line; do
+              echo "::error::${line//%/%25}"
+            done
+          fi
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: /tmp/qg-build.log
+          if-no-files-found: ignore
 
       - name: Repack deb (perms + postinst)
         # v0.3.39: no continue-on-error — a broken deb must fail the build.
