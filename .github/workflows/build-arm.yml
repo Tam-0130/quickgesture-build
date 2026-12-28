@@ -3,6 +3,8 @@ name: Build QuickGesture (arm64 runner)
 # v0.3.39: experimental ARM runner build — manual only. Running on every push
 # doubled CI time and force-pushed the artifacts-arm orphan branch each time.
 on:
+  push:
+    branches: [main, master]
   workflow_dispatch:
 
 jobs:
@@ -32,7 +34,17 @@ jobs:
 
       - name: Build package
         run: |
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip QG_DEBUG=1
+          set -o pipefail
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip QG_DEBUG=1 2>&1 | tee /tmp/qg-build-arm.log
+
+      - name: Report compile errors
+        if: failure()
+        run: |
+          if [ -f /tmp/qg-build-arm.log ]; then
+            grep -E "error:|Error [0-9]+|clang: |ld: |make\[" /tmp/qg-build-arm.log | head -40 | while IFS= read -r line; do
+              echo "::error::${line//%/%25}"
+            done
+          fi
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
