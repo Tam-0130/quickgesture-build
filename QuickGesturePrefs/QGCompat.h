@@ -240,7 +240,7 @@ static inline UITableView *QGControllerTableView(UIViewController *vc) {
 
 static inline NSArray<NSDictionary *> *QGSystemActionCatalog(void) {
     return @[
-        @{@"value": @"vpn",             @"name": @"开关 VPN",       @"detail": @"切换系统 VPN 连接；无权限时打开 VPN 设置", @"symbol": @"network"},
+        @{@"value": @"vpn",             @"name": @"开关 VPN",       @"detail": @"开关当前 VPN 配置的连接（自动选中正在使用/已启用的配置）", @"symbol": @"network"},
         @{@"value": @"orientation",    @"name": @"切换方向锁定",   @"detail": @"开/关竖排方向锁定（控制中心同款）",       @"symbol": @"lock.rotation"},
         @{@"value": @"screenshot",     @"name": @"截屏",           @"detail": @"调用系统截屏并保存到照片",               @"symbol": @"camera.viewfinder"},
         @{@"value": @"screenshotCopy", @"name": @"截屏并复制",     @"detail": @"截取当前屏幕并放入剪贴板",             @"symbol": @"doc.on.clipboard"},
@@ -249,6 +249,8 @@ static inline NSArray<NSDictionary *> *QGSystemActionCatalog(void) {
         @{@"value": @"notificationCenter", @"name": @"打开通知中心", @"detail": @"呼出通知中心",                     @"symbol": @"bell.badge.fill"},
         @{@"value": @"appSwitcher",     @"name": @"打开多任务",     @"detail": @"呼出 App 切换器",                   @"symbol": @"square.stack.3d.up"},
         @{@"value": @"flashlight",      @"name": @"开关手电筒",     @"detail": @"切换后置手电筒",                     @"symbol": @"flashlight.on.fill"},
+        @{@"value": @"mute",           @"name": @"切换铃声/静音",   @"detail": @"翻转系统响铃与静音状态（静音键同款）",   @"symbol": @"bell.slash.fill"},
+        @{@"value": @"screenRecord",   @"name": @"开关录屏",       @"detail": @"开始/停止系统屏幕录制",                 @"symbol": @"record.circle"},
     ];
 }
 static inline NSDictionary *QGSystemActionInfo(NSString *value) {

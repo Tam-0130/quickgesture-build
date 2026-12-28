@@ -146,6 +146,8 @@ static NSArray *QGSystemActionTuple(NSString *value) {
             @"notificationCenter": @[@"打开通知中心", @"bell.badge.fill"],
             @"appSwitcher":    @[@"打开多任务",   @"square.stack.3d.up"],
             @"flashlight":     @[@"开关手电筒",   @"flashlight.on.fill"],
+            @"mute":           @[@"切换铃声/静音", @"bell.slash.fill"],
+            @"screenRecord":   @[@"开关录屏",     @"record.circle"],
         };
     });
     return map[value];
@@ -490,7 +492,11 @@ static void QGDumpURLOpeners(void) {
 + (UIImage *)qg_sysRenderScreen;
 + (void)qg_sysToggleVPN;
 + (void)qg_sysVPNFallback;
++ (void)qg_sysVPNApply:(id)mgr connect:(BOOL)connect;
++ (void)qg_sysVPNSetEnabled:(id)mgr on:(BOOL)on then:(void (^)(BOOL ok))then;
 + (void)qg_sysToggleOrientationLock;
++ (void)qg_sysToggleMute;
++ (void)qg_sysToggleScreenRecording;
 + (void)qg_sysLockScreen;
 + (void)qg_sysControlCenter;
 + (void)qg_sysNotificationCenter;
@@ -507,13 +513,6 @@ static void QGDumpURLOpeners(void) {
 #pragma mark - System action helpers (v0.3.41)
 
 // Resolved purely at runtime: no private headers, no hard framework link.
-@interface QGNEVPNManager : NSObject
-+ (instancetype)sharedManager;
-@property (nonatomic, getter=isEnabled) BOOL enabled;
-- (void)loadFromPreferencesWithCompletionHandler:(void (^)(NSError *error))handler;
-- (void)saveToPreferencesWithCompletionHandler:(void (^)(NSError *error))handler;
-@end
-
 static id QGSysInstance(const char *name) {
     Class c = objc_getClass(name);
     if (!c) return nil;
@@ -532,21 +531,75 @@ static SEL QGSysFirstSel(id obj, NSArray<NSString *> *names) {
     }
     return NULL;
 }
-// Only called when the probe switch is on. Dump just the relevant selectors so
-// a device-specific class layout can be diagnosed from the UDP log.
+// Only called when the probe switch is on. Include the type encoding so a
+// device-specific private API can be called with the correct signature.
 static void QGSysDump(id obj, const char *label) {
     if (!obj || !QGProbeEnabled()) return;
     QGProbe("sys %s class=%s", label, object_getClassName(obj));
     unsigned int n = 0;
     Method *ms = class_copyMethodList(object_getClass(obj), &n);
-    for (unsigned int i = 0; i < n; i++) {
+    int shown = 0;
+    for (unsigned int i = 0; i < n && shown < 60; i++) {
         const char *nm = sel_getName(method_getName(ms[i]));
-        if (nm && (strstr(nm, "lock") || strstr(nm, "creen") || strstr(nm, "resent") ||
-                   strstr(nm, "witcher") || strstr(nm, "enter") || strstr(nm, "lash") ||
-                   strstr(nm, "unnel") || strstr(nm, "ome")))
-            QGProbe("sys %s method: %s", label, nm);
+        if (!nm) continue;
+        if (!(strcasestr(nm, "lock") || strcasestr(nm, "rient") || strcasestr(nm, "creen") ||
+              strcasestr(nm, "ecord") || strcasestr(nm, "unnel") || strcasestr(nm, "resent") ||
+              strcasestr(nm, "witcher") || strcasestr(nm, "nter") || strcasestr(nm, "lash") ||
+              strcasestr(nm, "ute") || strcasestr(nm, "nabled") || strcasestr(nm, "ome") ||
+              strcasestr(nm, "eferen") || strcasestr(nm, "hared") || strcasestr(nm, "urrent"))) continue;
+        QGProbe("sys %s method: %s enc=%s", label, nm, method_getTypeEncoding(ms[i]) ?: "?");
+        shown++;
     }
     free(ms);
+}
+// Enumerate loaded classes whose name contains a keyword (probe-gated, called
+// once per diagnostic action) so device-specific private classes are visible.
+static void QGSysDumpClasses(const char *needle) {
+    if (!QGProbeEnabled() || !needle) return;
+    unsigned int n = objc_getClassList(NULL, 0);
+    if (!n || n > 100000) return;
+    Class *cs = (Class *)malloc(sizeof(Class) * n);
+    if (!cs) return;
+    n = (unsigned int)objc_getClassList(cs, (int)n);
+    int shown = 0;
+    for (unsigned int i = 0; i < n && shown < 40; i++) {
+        const char *nm = class_getName(cs[i]);
+        if (nm && strcasestr(nm, needle)) {
+            QGProbe("sys class: %s", nm);
+            shown++;
+        }
+    }
+    free(cs);
+}
+// Read an integer-ish value through KVC (NEVPNConnection.status, isEnabled, ...)
+static long long QGSysInt(id obj, NSString *key, long long fallback) {
+    if (!obj || !key) return fallback;
+    @try {
+        id v = [obj valueForKey:key];
+        if ([v respondsToSelector:@selector(longLongValue)]) return [v longLongValue];
+    } @catch (__unused NSException *e) {}
+    return fallback;
+}
+// Read a BOOL through one of several getter names, adapting to the return type.
+static BOOL QGSysGetBool(id obj, NSArray<NSString *> *names, BOOL *outVal) {
+    for (NSString *n in names) {
+        SEL s = NSSelectorFromString(n);
+        if (!obj || ![obj respondsToSelector:s]) continue;
+        const char *ret = [obj methodSignatureForSelector:s].methodReturnType;
+        if (!ret) continue;
+        while (*ret && strchr("rnNoORV", *ret)) ret++;
+        @try {
+            if (*ret == '@') {
+                id v = ((id (*)(id, SEL))objc_msgSend)(obj, s);
+                *outVal = [v respondsToSelector:@selector(boolValue)] ? [v boolValue] : (v != nil);
+            } else if (*ret == 'B' || *ret == 'c' || *ret == 'C' || *ret == 'i' || *ret == 'q' || *ret == 'l' || *ret == 's') {
+                *outVal = ((BOOL (*)(id, SEL))objc_msgSend)(obj, s) != 0;
+            } else continue;
+            QGProbe("sys get %s -> %d (ret %s)", n.UTF8String, (int)*outVal, ret);
+            return YES;
+        } @catch (__unused NSException *e) { QGProbe("sys get %s threw", n.UTF8String); }
+    }
+    return NO;
 }
 // Fire the first available selector, adapting to 0/1/2 arguments by signature.
 // arg1 is passed as a 64-bit integer (covers BOOL/NSInteger/enum params).
@@ -567,6 +620,78 @@ static BOOL QGSysFire(id obj, NSArray<NSString *> *cands, long long arg1) {
         } @catch (NSException *e) {
             QGProbe("sys %s threw %s", n.UTF8String, e.name.UTF8String ?: "?");
         }
+    }
+    return NO;
+}
+// Fire a two-argument selector (arg1: BOOL/integer, arg2: object OR integer),
+// choosing the cast from the declared type. Needed for e.g.
+// SBOrientationLockManager -setLockOverrideEnabled:forReason:.
+static BOOL QGSysFire2(id obj, NSString *name, long long arg1, id objArg2, long long intArg2) {
+    if (!obj || !name.length) return NO;
+    SEL s = NSSelectorFromString(name);
+    if (![obj respondsToSelector:s]) return NO;
+    NSMethodSignature *sig = [obj methodSignatureForSelector:s];
+    if (sig.numberOfArguments != 4) return NO;
+    const char *t3 = [sig getArgumentTypeAtIndex:3];
+    while (t3 && *t3 && strchr("rnNoORV", *t3)) t3++;
+    @try {
+        if (t3 && *t3 == '@')
+            ((void (*)(id, SEL, long long, id))objc_msgSend)(obj, s, arg1, objArg2);
+        else
+            ((void (*)(id, SEL, long long, long long))objc_msgSend)(obj, s, arg1, intArg2);
+        QGProbe("sys fired2 %s arg3=%s", name.UTF8String, t3 ?: "?");
+        return YES;
+    } @catch (NSException *e) {
+        QGProbe("sys %s threw %s", name.UTF8String, e.name.UTF8String ?: "?");
+    }
+    return NO;
+}
+// Start the CURRENT VPN configuration's tunnel. Never hard-codes an IMP: the
+// selector + argument count come from the runtime signature.
+static BOOL QGSysStartTunnel(id conn) {
+    if (!conn) return NO;
+    NSArray *names = @[@"startVPNTunnelWithOptions:andReturnError:",
+                       @"startVPNTunnelAndReturnError:", @"startVPNTunnel",
+                       @"startTunnelWithOptions:andReturnError:", @"startTunnel"];
+    for (NSString *n in names) {
+        SEL s = NSSelectorFromString(n);
+        if (![conn respondsToSelector:s]) continue;
+        NSUInteger argc = [conn methodSignatureForSelector:s].numberOfArguments;
+        @try {
+            if (argc == 4) ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(conn, s, @{}, NULL);
+            else if (argc == 3) ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(conn, s, NULL);
+            else if (argc == 2) ((BOOL (*)(id, SEL))objc_msgSend)(conn, s);
+            else continue;
+            QGProbe("sys vpn start fired %s argc=%lu", n.UTF8String, (unsigned long)argc);
+            return YES;
+        } @catch (__unused NSException *e) { QGProbe("sys vpn start %s threw", n.UTF8String); }
+    }
+    return NO;
+}
+
+// ReplayKit fallback with a handler so the actual error reaches the UDP log;
+// system-wide recording lives in SpringBoard private classes on iOS 17, so
+// those are tried first.
+static BOOL QGSysReplayKitToggle(id rec, BOOL start) {
+    if (!rec) return NO;
+    SEL s = start ? sel_registerName("startRecordingWithHandler:") : sel_registerName("stopRecordingWithHandler:");
+    if (![rec respondsToSelector:s]) return NO;
+    @try {
+        if (start) {
+            ((void (*)(id, SEL, id))objc_msgSend)(rec, s, ^(NSError *err) {
+                QGProbe("sys record replaykit start err=%s", err ? [err.localizedDescription UTF8String] : "nil");
+            });
+        } else {
+            ((void (*)(id, SEL, id))objc_msgSend)(rec, s, ^(id preview, NSError *err) {
+                QGProbe("sys record replaykit stop err=%s preview=%s",
+                        err ? [err.localizedDescription UTF8String] : "nil",
+                        preview ? object_getClassName(preview) : "nil");
+            });
+        }
+        QGProbe("sys record replaykit %s fired", start ? "start" : "stop");
+        return YES;
+    } @catch (NSException *e) {
+        QGProbe("sys record replaykit threw %s", e.name.UTF8String ?: "?");
     }
     return NO;
 }
@@ -794,6 +919,8 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     else if ([value isEqualToString:@"notificationCenter"]) [self qg_sysNotificationCenter];
     else if ([value isEqualToString:@"appSwitcher"]) [self qg_sysAppSwitcher];
     else if ([value isEqualToString:@"flashlight"]) [self qg_sysFlashlight];
+    else if ([value isEqualToString:@"mute"]) [self qg_sysToggleMute];
+    else if ([value isEqualToString:@"screenRecord"]) [self qg_sysToggleScreenRecording];
     else QGProbe("sys unknown action %s", value.UTF8String ?: "?");
 }
 
@@ -864,75 +991,171 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     QGProbe("sys vpn fallback: opening VPN settings");
     [self openURL:@"App-Prefs:root=VPN"];
 }
-+ (void)qg_sysToggleVPN {
-    // NetworkExtension is not linked — load lazily, then use the public
-    // NEVPNManager API. SpringBoard may lack the VPN entitlement; in that
-    // case load/save returns an error and we open the VPN settings page.
-    dlopen("/System/Library/Frameworks/NetworkExtension.framework/NetworkExtension", RTLD_LAZY);
-    Class c = objc_getClass("NEVPNManager");
-    if (!c || ![c respondsToSelector:@selector(sharedManager)]) { [self qg_sysVPNFallback]; return; }
-    QGNEVPNManager *mgr = ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedManager));
-    if (!mgr) { [self qg_sysVPNFallback]; return; }
-    QGProbe("sys vpn manager=%s", object_getClassName(mgr));
-    if (![mgr respondsToSelector:@selector(loadFromPreferencesWithCompletionHandler:)] ||
-        ![mgr respondsToSelector:@selector(saveToPreferencesWithCompletionHandler:)]) {
-        [self qg_sysVPNFallback];
+// Set the config's enabled flag (what the Settings VPN switch does) and save.
++ (void)qg_sysVPNSetEnabled:(id)mgr on:(BOOL)on then:(void (^)(BOOL ok))then {
+    SEL save = sel_registerName("saveToPreferencesWithCompletionHandler:");
+    if (![mgr respondsToSelector:@selector(setEnabled:)] || ![mgr respondsToSelector:save]) {
+        QGProbe("sys vpn setEnabled/save unavailable");
+        if (then) then(NO);
         return;
     }
-    [mgr loadFromPreferencesWithCompletionHandler:^(NSError *err) {
-        QGProbe("sys vpn load err=%s", err ? [err.localizedDescription UTF8String] : "nil");
-        if (err) { dispatch_async(dispatch_get_main_queue(), ^{ [self qg_sysVPNFallback]; }); return; }
-        BOOL wasOn = NO;
-        @try {
-            wasOn = mgr.isEnabled;
-            mgr.enabled = !wasOn;
-        } @catch (NSException *e) {
-            QGProbe("sys vpn enabled threw %s", e.name.UTF8String ?: "?");
-            dispatch_async(dispatch_get_main_queue(), ^{ [self qg_sysVPNFallback]; });
-            return;
-        }
-        [mgr saveToPreferencesWithCompletionHandler:^(NSError *e2) {
-            QGProbe("sys vpn save enabled=%d err=%s", (int)!wasOn, e2 ? [e2.localizedDescription UTF8String] : "nil");
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (e2) { [self qg_sysVPNFallback]; return; }
-                id conn = nil;
-                @try { conn = [mgr valueForKey:@"connection"]; } @catch (__unused NSException *e) {}
-                QGSysDump(conn, "NEVPNConnection");
-                if (!conn) return;
-                if (wasOn) { QGSysFire(conn, @[@"stopVPNTunnel"], 0); return; }
-                SEL st = QGSysFirstSel(conn, @[@"startVPNTunnelWithOptions:andReturnError:", @"startVPNTunnelAndReturnError:"]);
-                if (!st) return;
-                NSMethodSignature *sig = [conn methodSignatureForSelector:st];
-                @try {
-                    if (sig.numberOfArguments == 4)
-                        ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(conn, st, @{}, NULL);
-                    else if (sig.numberOfArguments == 3)
-                        ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(conn, st, NULL);
-                    QGProbe("sys vpn start fired %s", sel_getName(st));
-                } @catch (__unused NSException *e) { QGProbe("sys vpn start threw"); }
-            });
+    @try {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(mgr, @selector(setEnabled:), on);
+        ((void (*)(id, SEL, id))objc_msgSend)(mgr, save, ^(NSError *err) {
+            QGProbe("sys vpn save enabled=%d err=%s", (int)on,
+                    err ? [err.localizedDescription UTF8String] : "nil");
+            if (then) then(err == nil);
+        });
+    } @catch (NSException *e) {
+        QGProbe("sys vpn save threw %s", e.name.UTF8String ?: "?");
+        if (then) then(NO);
+    }
+}
+
+// Start/stop ONLY the chosen configuration's tunnel. `enabled` is flipped as
+// a last resort — it must never silently switch to a different configuration.
++ (void)qg_sysVPNApply:(id)mgr connect:(BOOL)connect {
+    id conn = nil;
+    @try { conn = [mgr valueForKey:@"connection"]; } @catch (__unused NSException *e) {}
+    QGSysDump(conn, "NEVPNConnection");
+    BOOL enabled = NO;
+    QGSysGetBool(mgr, @[@"isEnabled", @"enabled"], &enabled);
+    QGProbe("sys vpn apply %s cfg=%s enabled=%d conn=%s", connect ? "connect" : "disconnect",
+            object_getClassName(mgr), (int)enabled, conn ? object_getClassName(conn) : "nil");
+
+    // To connect, the configuration must be the enabled one; to disconnect we
+    // deliberately leave it enabled so iOS still remembers the current config.
+    if (connect && !enabled) {
+        [self qg_sysVPNSetEnabled:mgr on:YES then:^(BOOL ok) {
+            if (!ok) { dispatch_async(dispatch_get_main_queue(), ^{ [self qg_sysVPNFallback]; }); return; }
+            id c2 = nil;
+            @try { c2 = [mgr valueForKey:@"connection"]; } @catch (__unused NSException *e) {}
+            if (QGSysStartTunnel(c2)) return;
+            QGProbe("sys vpn enabled but tunnel start unavailable (system may auto-connect)");
         }];
-    }];
+        return;
+    }
+    BOOL fired = connect ? QGSysStartTunnel(conn)
+                         : QGSysFire(conn, @[@"stopVPNTunnel", @"stopTunnel"], 0);
+    if (fired) return;
+    if (!connect && enabled) {
+        // No connection stop API: use the Settings-style switch as fallback.
+        [self qg_sysVPNSetEnabled:mgr on:NO then:^(BOOL ok) {
+            if (!ok) dispatch_async(dispatch_get_main_queue(), ^{ [self qg_sysVPNFallback]; });
+        }];
+        return;
+    }
+    QGProbe("sys vpn ALL PATHS FAILED");
+    [self qg_sysVPNFallback];
+}
+
+// v0.3.42: "switch the CURRENT configuration", not a fixed personal VPN.
+// NETunnelProviderManager enumerates saved configs; NEVPNManager.sharedManager
+// is appended as the personal VPN. Pick the active (or enabled) one and only
+// toggle its tunnel — no hardcoded NEVPNManager.sharedManager.enabled flip.
++ (void)qg_sysToggleVPN {
+    dlopen("/System/Library/Frameworks/NetworkExtension.framework/NetworkExtension", RTLD_LAZY);
+    Class tunnelCls = objc_getClass("NETunnelProviderManager");
+    Class vpnCls = objc_getClass("NEVPNManager");
+    id shared = nil;
+    @try {
+        if (vpnCls && [vpnCls respondsToSelector:@selector(sharedManager)])
+            shared = ((id (*)(id, SEL))objc_msgSend)(vpnCls, @selector(sharedManager));
+    } @catch (__unused NSException *e) {}
+    QGProbe("sys vpn enumerate tunnel=%d personal=%s", (int)(tunnelCls != Nil),
+            shared ? object_getClassName(shared) : "nil");
+    if (tunnelCls) QGSysDump((id)tunnelCls, "NETunnelProviderManager-class");
+    if (vpnCls) QGSysDump((id)vpnCls, "NEVPNManager-class");
+    QGSysDumpClasses("VPN");
+
+    void (^pick)(NSArray *, NSError *) = ^(NSArray *managers, NSError *loadErr) {
+        QGProbe("sys vpn loadAll count=%lu err=%s", (unsigned long)managers.count,
+                loadErr ? [loadErr.localizedDescription UTF8String] : "nil");
+        NSMutableArray *list = [NSMutableArray array];
+        for (id m in managers) if (m && ![list containsObject:m]) [list addObject:m];
+        if (shared && ![list containsObject:shared]) [list addObject:shared];
+        id active = nil, enabledCfg = nil;
+        for (id m in list) {
+            BOOL en = NO;
+            QGSysGetBool(m, @[@"isEnabled", @"enabled"], &en);
+            id conn = nil;
+            @try { conn = [m valueForKey:@"connection"]; } @catch (__unused NSException *e) {}
+            long long st = QGSysInt(conn, @"status", 0);
+            NSString *name = nil;
+            @try { name = [m valueForKey:@"localizedDescription"]; } @catch (__unused NSException *e) {}
+            QGProbe("sys vpn cfg=%s enabled=%d status=%lld conn=%s",
+                    [[name description] UTF8String] ?: "?", (int)en, st,
+                    conn ? object_getClassName(conn) : "nil");
+            // NEVPNStatus: 0 Invalid, 1 Disconnected, 2 Connecting,
+            // 3 Connected, 4 Reasserting, 5 Disconnecting
+            if ((st == 2 || st == 3 || st == 4) && !active) active = m;
+            if (en && !enabledCfg) enabledCfg = m;
+        }
+        id target = active ?: (enabledCfg ?: (shared ?: list.firstObject));
+        if (!target) { QGProbe("sys vpn no configuration found"); [self qg_sysVPNFallback]; return; }
+        QGProbe("sys vpn current picked=%s active=%d enabled=%d -> %s",
+                object_getClassName(target), (int)(active != nil), (int)(enabledCfg != nil),
+                active ? "disconnect" : "connect");
+        [self qg_sysVPNApply:target connect:(active == nil)];
+    };
+    SEL loadAll = sel_registerName("loadAllFromPreferencesWithCompletionHandler:");
+    if (tunnelCls && [tunnelCls respondsToSelector:loadAll]) {
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(tunnelCls, loadAll, pick);
+        } @catch (NSException *e) {
+            QGProbe("sys vpn loadAll threw %s", e.name.UTF8String ?: "?");
+            pick(nil, nil);
+        }
+    } else {
+        QGProbe("sys vpn loadAll unavailable");
+        pick(nil, nil);
+    }
 }
 
 + (void)qg_sysToggleOrientationLock {
     id m = QGSysInstance("SBOrientationLockManager");
     QGSysDump(m, "SBOrientationLockManager");
-    if (!m) { QGProbe("sys orientation: manager missing"); return; }
-    SEL get = QGSysFirstSel(m, @[@"lockOverrideEnabled", @"isLocked", @"orientationLockEnabled"]);
-    BOOL on = NO;
-    @try { if (get) on = ((BOOL (*)(id, SEL))objc_msgSend)(m, get); } @catch (__unused NSException *e) {}
-    QGProbe("sys orientation current=%d get=%s", (int)on, get ? sel_getName(get) : "none");
-    SEL set = QGSysFirstSel(m, @[@"setLockOverrideEnabled:", @"setOrientationLockEnabled:", @"setLocked:"]);
-    if (set) {
-        @try {
-            ((void (*)(id, SEL, BOOL))objc_msgSend)(m, set, !on);
-            QGProbe("sys orientation set -> %d via %s", (int)!on, sel_getName(set));
-            return;
-        } @catch (__unused NSException *e) {}
+    if (!m) { QGProbe("sys orientation: manager missing, scanning classes"); QGSysDumpClasses("OrientationLock"); return; }
+    NSArray *getters = @[@"lockOverrideEnabled", @"isLocked", @"orientationLockEnabled", @"isOrientationLocked", @"lockOverride"];
+    BOOL on = NO, haveGet = QGSysGetBool(m, getters, &on);
+    QGProbe("sys orientation current=%d getter=%d", (int)on, (int)haveGet);
+
+    // iOS 13+ uses -setLockOverrideEnabled:forReason:; a bare BOOL setter is
+    // silently ignored. Try every candidate and VERIFY the getter changed —
+    // "fired" alone is not proof that anything happened.
+    NSArray *twoArg = @[@"setLockOverrideEnabled:forReason:",
+                        @"setOrientationLockEnabled:forReason:",
+                        @"setLockOverrideEnabled:forReason:animated:",
+                        @"setLockOverride:forReason:"];
+    NSArray *reasons = @[@"QuickGesture", @"ControlCenter", @"SBControlCenter"];
+    NSArray *oneArg = @[@"setLockOverrideEnabled:", @"setOrientationLockEnabled:",
+                        @"setLocked:", @"setLockOverride:"];
+    NSArray *noArg  = haveGet
+        ? (on ? @[@"toggleOrientationLock", @"toggleLockOverride", @"unlock"]
+              : @[@"toggleOrientationLock", @"toggleLockOverride", @"lock"])
+        : @[@"toggleOrientationLock", @"toggleLockOverride"];
+
+    for (NSString *n in twoArg) {
+        for (NSString *reason in reasons) {
+            if (!QGSysFire2(m, n, !on, reason, 1)) continue;
+            if (!haveGet) { QGProbe("sys orientation fired %s (no getter to verify)", n.UTF8String); return; }
+            BOOL after = on;
+            QGSysGetBool(m, getters, &after);
+            QGProbe("sys orientation %s reason=%s -> %d", n.UTF8String, reason.UTF8String, (int)after);
+            if (after != on) return;
+        }
     }
-    if (QGSysFire(m, on ? @[@"unlock"] : @[@"lock"], 0)) return;
+    for (NSString *n in oneArg) {
+        if (!QGSysFire(m, @[n], !on)) continue;
+        if (!haveGet) { QGProbe("sys orientation fired %s (no getter to verify)", n.UTF8String); return; }
+        BOOL after = on;
+        QGSysGetBool(m, getters, &after);
+        QGProbe("sys orientation %s -> %d", n.UTF8String, (int)after);
+        if (after != on) return;
+    }
+    if (QGSysFire(m, noArg, 0)) return;
     QGProbe("sys orientation ALL PATHS FAILED");
+    QGSysDumpClasses("OrientationLock");
 }
 
 + (void)qg_sysLockScreen {
@@ -979,6 +1202,107 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     } @catch (__unused NSException *e) {
         QGProbe("sys flashlight threw");
     }
+}
+
+// v0.3.42: flip the system ringer/silent state via Celestial's
+// AVSystemController "RingerMute" attribute (the same path the mute switch
+// uses). Read the current attribute first so the action is a real toggle.
++ (void)qg_sysToggleMute {
+    dlopen("/System/Library/PrivateFrameworks/Celestial.framework/Celestial", RTLD_LAZY);
+    Class c = objc_getClass("AVSystemController");
+    id av = nil;
+    @try {
+        if (c && [c respondsToSelector:@selector(sharedAVSystemController)])
+            av = ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedAVSystemController));
+    } @catch (__unused NSException *e) {}
+    QGSysDump(av, "AVSystemController");
+    if (!av) { QGProbe("sys mute: AVSystemController missing"); QGSysDumpClasses("AVSystem"); return; }
+    SEL read = sel_registerName("attributeForKey:");
+    SEL get  = sel_registerName("getAttribute:forKey:error:");
+    SEL set  = sel_registerName("setAttribute:forKey:error:");
+    QGProbe("sys mute api attr=%d get=%d set=%d", (int)[av respondsToSelector:read],
+            (int)[av respondsToSelector:get], (int)[av respondsToSelector:set]);
+    if (![av respondsToSelector:set]) { QGProbe("sys mute: no setAttribute"); QGSysDumpClasses("Ringer"); return; }
+
+    for (NSString *key in @[@"RingerMute", @"ringerMute", @"RingerMuted"]) {
+        id cur = nil;
+        @try {
+            if ([av respondsToSelector:read])
+                cur = ((id (*)(id, SEL, id))objc_msgSend)(av, read, key);
+            if (!cur && [av respondsToSelector:get])
+                ((BOOL (*)(id, SEL, id *, id, NSError **))objc_msgSend)(av, get, &cur, key, NULL);
+            if (!cur) cur = [av valueForKey:key];
+        } @catch (NSException *e) { QGProbe("sys mute read threw %s", e.name.UTF8String ?: "?"); }
+        BOOL muted = ([cur respondsToSelector:@selector(boolValue)] ? [cur boolValue] : (cur != nil));
+        QGProbe("sys mute key=%s cur=%s muted=%d", key.UTF8String,
+                [[cur description] UTF8String] ?: "nil", (int)muted);
+        BOOL next = !muted;
+        BOOL ok = NO;
+        @try {
+            ok = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(av, set, @(next), key, NULL);
+        } @catch (NSException *e) { QGProbe("sys mute set threw %s", e.name.UTF8String ?: "?"); }
+        QGProbe("sys mute set key=%s -> %d ok=%d", key.UTF8String, (int)next, (int)ok);
+        // verify by reading back; only then is this key a real mute attribute
+        id after = nil;
+        @try {
+            if ([av respondsToSelector:read])
+                after = ((id (*)(id, SEL, id))objc_msgSend)(av, read, key);
+            if (!after && [av respondsToSelector:get])
+                ((BOOL (*)(id, SEL, id *, id, NSError **))objc_msgSend)(av, get, &after, key, NULL);
+        } @catch (__unused NSException *e) {}
+        if (ok && (!after || ([after respondsToSelector:@selector(boolValue)] && [after boolValue] == next))) {
+            QGProbe("sys mute success -> %d", (int)next);
+            return;
+        }
+    }
+    // Fallback: SpringBoard-side mute toggles, if Celestial is unavailable.
+    for (NSString *cn in @[@"SBVolumeController", @"SBMediaController", @"SBRingerController"]) {
+        id m = QGSysInstance(cn.UTF8String);
+        if (!m) continue;
+        QGSysDump(m, cn.UTF8String);
+        if (QGSysFire(m, @[@"toggleMute", @"toggleRingerMute", @"setRingerMuted:", @"toggleSilentMode"], 1)) return;
+    }
+    QGProbe("sys mute ALL PATHS FAILED");
+    QGSysDumpClasses("Ringer");
+}
+
++ (void)qg_sysToggleScreenRecording {
+    QGSysDumpClasses("ScreenRecord");
+    NSArray *classNames = @[@"SBScreenRecordingController", @"SBScreenRecorder",
+                            @"SBScreenRecordingManager", @"SBScreenRecordingSession",
+                            @"CCUIScreenRecordingModule", @"SBReplayKitController"];
+    BOOL recording = NO, haveState = NO;
+    for (NSString *cn in classNames) {
+        Class c = objc_getClass(cn.UTF8String);
+        if (!c) continue;
+        QGProbe("sys record class %s found", cn.UTF8String);
+        id m = QGSysInstance(cn.UTF8String);
+        if (!m) continue;
+        QGSysDump(m, cn.UTF8String);
+        BOOL st = NO;
+        if (QGSysGetBool(m, @[@"isRecording", @"recording", @"isScreenRecording"], &st)) {
+            recording = st; haveState = YES;
+        }
+        if (QGSysFire(m, @[@"toggleScreenRecording", @"toggleRecording", @"toggleScreenCapture",
+                           @"startScreenRecording", @"stopScreenRecording", @"toggle"], 0)) return;
+        if (haveState && QGSysFire(m, @[@"setRecording:", @"setScreenRecordingEnabled:"], !recording)) return;
+    }
+    dlopen("/System/Library/Frameworks/ReplayKit.framework/ReplayKit", RTLD_LAZY);
+    Class rp = objc_getClass("RPScreenRecorder");
+    id rec = nil;
+    @try {
+        if (rp) {
+            SEL sh = QGSysFirstSel((id)rp, @[@"sharedRecorder", @"shared"]);
+            if (sh) rec = ((id (*)(id, SEL))objc_msgSend)((id)rp, sh);
+        }
+    } @catch (__unused NSException *e) {}
+    QGSysDump(rec, "RPScreenRecorder");
+    BOOL isRec = NO;
+    if (QGSysGetBool(rec, @[@"isRecording", @"recording"], &isRec)) recording = isRec;
+    QGProbe("sys record replaykit=%s recording=%d", rec ? object_getClassName(rec) : "nil", (int)recording);
+    if (QGSysReplayKitToggle(rec, !recording)) return;
+    if (QGSysFire(rec, @[@"startRecording", @"stopRecording"], 0)) return;
+    QGProbe("sys record ALL PATHS FAILED");
 }
 
 // In-process direct call into ysxj (both tweaks live in SpringBoard; the
