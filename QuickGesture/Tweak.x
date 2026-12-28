@@ -182,9 +182,22 @@ static NSString * const kDarwinName = @"com.quickgesture.tweak/prefschanged";
     dispatch_once(&once, ^{ s = [QGConfig new]; [s reload]; });
     return s;
 }
-// v0.3.5: defined in the SBMainWorkspace probe section
 static id g_wsTemplateSettings;
-static id QGMainSpringboardScene(void);
+// springboard's main SBWindowScene — feeds SBActivationSettings setWindowScene:
+static id QGMainSpringboardScene(void) {
+    Class swc = objc_getClass("SBWindowScene");
+    if (!swc) return nil;
+    @try {
+        id ui = [UIApplication sharedApplication];
+        if (!ui || ![ui respondsToSelector:@selector(connectedScenes)]) return nil;
+        for (id scene in [(UIApplication *)ui connectedScenes]) {
+            if ([scene isKindOfClass:swc]) return scene;
+        }
+    } @catch (NSException *e) {
+        QGProbe("scene probe exception: %s", e.name.UTF8String);
+    }
+    return nil;
+}
 static void QGPrewarmIcons(NSDictionary *root); // defined after QGExecutor
 static void QGScanLaunchAPIs(void); // defined after QGExecutor
 
@@ -443,7 +456,6 @@ static double g_lastFbsFireTime = -999.0;
 // v0.2.5 ScreenCore alignment: the sc-launch probe hook captures the location
 // string and SBActivationSettings object ScreenCore actually passes; our Tier 0
 // reuses them (probe logs show passing nils makes the call a silent no-op)
-static id g_scTemplateLocation = nil;
 static id g_scTemplateSettings = nil;
 // v0.3.7: verify a settings object actually carries a windowScene. There is
 // NO windowScene getter on SBActivationSettings (v0.3.6 probes: every strategy
@@ -2519,67 +2531,14 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
 // in UIWindow sendEvent: before %orig and does not depend on hitTest, so it
 // keeps working without hijacking SC's window.
 
-// v0.1.4 diagnostic: dump SpringBoard's own launch options (icon taps) so we
-// can mimic them — FBS may throttle activations that lack UI-origin metadata
-%hook FBSSystemService
-- (void)openApplication:(NSString *)bundleID options:(NSDictionary *)options withResult:(id)result {
-    NSString *flat = [options.description stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-    QGProbe("sb-fbs launch %s opts=%s", bundleID.UTF8String ?: "?", flat.UTF8String ?: "nil");
-    %orig;
-}
-%end
-
-// v0.2.4 ground-truth probe: log the args ScreenCore actually passes to the
-// icon-tap launch entry (user triggers a ScreenCore gesture launch, we read
-// the probe log and align our Tier 0 call)
-// v0.2.5: also CAPTURE location + settings as templates for our Tier 0 call
-%hook SBUIController
-- (void)activateApplication:(id)application fromIcon:(id)icon location:(id)location activationSettings:(id)settings actions:(id)actions {
-    @try {
-        NSString *appId = nil;
-        if ([application respondsToSelector:@selector(bundleIdentifier)]) appId = [application performSelector:@selector(bundleIdentifier)];
-        else if ([application respondsToSelector:@selector(displayIdentifier)]) appId = [application performSelector:@selector(displayIdentifier)];
-        QGProbe("sc-launch app=%s(%s) icon=%s loc=%s settings=%s actions=%s",
-                appId.UTF8String ?: "?", application ? object_getClassName(application) : "nil",
-                icon ? object_getClassName(icon) : "nil",
-                location ? object_getClassName(location) : "nil",
-                settings ? object_getClassName(settings) : "nil",
-                actions ? object_getClassName(actions) : "nil");
-        // v0.3.2: resolve the CALLER — SpringBoard runs the arm64e slice, so
-        // the statically-analysed arm64 addresses don't apply. Map the return
-        // address into its image to get the exact launch call site offset.
-        {
-            void *ra = __builtin_return_address(0);
-            Dl_info info = {0};
-            if (ra && dladdr(ra, &info) && info.dli_fname) {
-                uintptr_t base = (uintptr_t)info.dli_fbase;
-                QGProbe("sc-launch caller img=%s ra_off=0x%llx", strrchr(info.dli_fname, '/') ? strrchr(info.dli_fname, '/') + 1 : info.dli_fname,
-                        (unsigned long long)((uintptr_t)ra - base));
-            }
-        }
-        if ([location isKindOfClass:[NSString class]])
-            QGProbe("sc-launch location value: %s", [location UTF8String]);
-        {
-            NSString *flat = [((NSDictionary *)settings).description stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
-            QGProbe("sc-launch settings: %s", flat.UTF8String ?: "nil");
-        }
-        if (location && !g_scTemplateLocation) g_scTemplateLocation = location;
-        if (settings && !g_scTemplateSettings) {
-            g_scTemplateSettings = settings;
-            // v0.3.11: discover the windowScene enum value NOW (probe against
-            // a template that actually carries the value) and persist it —
-            // future boots construct settings at ctor without any SC launch
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                NSInteger idx = QGFindWindowSceneSettingIdx();
-                QGProbe("sc-launch idx discovery result=%ld", (long)idx);
-            });
-        }
-    } @catch (NSException *e) {
-        QGProbe("sc-launch probe exception: %s", e.name.UTF8String);
-    }
-    %orig;
-}
-%end
+// v0.3.33: REMOVED the FBSSystemService / SBUIController / SBMainWorkspace
+// log-only probe hooks. Even though they always called %orig, replacing the
+// IMP of methods ScreenCore also hooks (notably SBUIController
+// activateApplication:fromIcon:location:activationSettings:actions:, which SC
+// calls when toggling its debug mode) trips SC's hook integrity check and
+// disables all SC gestures on debug toggle. Our Tier 0 launch uses the
+// persisted windowScene setting idx and the FBS fallback, so no SC template
+// hook is needed.
 
 // v0.3.4: probe the three in-process launch handlers SBMainWorkspace exposes.
 // ScreenCore launches by calling one of these DIRECTLY inside the SpringBoard
@@ -2587,71 +2546,6 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
 // pays an XPC hop + FrontBoard queue first. Log-only — %orig always runs — so
 // we can see the full native chain (icon taps, FBS launches, ScreenCore
 // launches) and which handler + args the fast path uses.
-static id g_wsTemplateSettings = nil;
-// v0.3.5: springboard's main SBWindowScene — feeds SBActivationSettings
-// setWindowScene: for the SC-replica Tier 0 launch
-static id QGMainSpringboardScene(void) {
-    Class swc = objc_getClass("SBWindowScene");
-    if (!swc) return nil;
-    @try {
-        id ui = [UIApplication sharedApplication];
-        if (!ui || ![ui respondsToSelector:@selector(connectedScenes)]) return nil;
-        for (id scene in [(UIApplication *)ui connectedScenes]) {
-            if ([scene isKindOfClass:swc]) return scene;
-        }
-    } @catch (NSException *e) {
-        QGProbe("scene probe exception: %s", e.name.UTF8String);
-    }
-    return nil;
-}
-
-static void QGProbeWsLaunch(const char *tag, id application, id options, id settings, id origin, void *ra) {
-    @try {
-        NSString *appId = nil;
-        if ([application respondsToSelector:@selector(bundleIdentifier)])
-            appId = [(SBApplication *)application performSelector:@selector(bundleIdentifier)];
-        else if (application && [application respondsToSelector:@selector(displayIdentifier)])
-            appId = [application performSelector:@selector(displayIdentifier)];
-        Dl_info info = {0};
-        const char *caller = "?";
-        unsigned long long raOff = 0;
-        if (ra && dladdr(ra, &info) && info.dli_fname) {
-            caller = strrchr(info.dli_fname, '/') ? strrchr(info.dli_fname, '/') + 1 : info.dli_fname;
-            raOff = (unsigned long long)((uintptr_t)ra - (uintptr_t)info.dli_fbase);
-        }
-        QGProbe("ws-%s app=%s(%s) opts=%s set=%s origin=%s caller=%s+0x%llx",
-                tag,
-                appId.UTF8String ?: "?",
-                application ? object_getClassName(application) : "nil",
-                options ? object_getClassName(options) : "nil",
-                settings ? object_getClassName(settings) : "nil",
-                origin ? ([origin isKindOfClass:[NSString class]] ? [(NSString *)origin UTF8String] : object_getClassName(origin)) : "nil",
-                caller, raOff);
-    } @catch (NSException *e) {
-        QGProbe("ws-probe exception: %s", e.name.UTF8String);
-    }
-}
-
-%hook SBMainWorkspace
-- (void)_handleOpenApplicationRequest:(id)application options:(id)options activationSettings:(id)settings origin:(id)origin withResult:(id)result {
-    QGProbeWsLaunch("open", application, options, settings, origin, __builtin_return_address(0));
-    // v0.3.5: keep a copy of the system-built SBActivationSettings as the
-    // Tier 0 fallback template (alloc/init route may not cover everything)
-    if (settings && !g_wsTemplateSettings) {
-        @try { g_wsTemplateSettings = [(id)settings copy]; } @catch (NSException *e) {}
-    }
-    %orig;
-}
-- (void)_handleTrustedOpenRequestForApplication:(id)application options:(id)options activationSettings:(id)settings origin:(id)origin withResult:(id)result {
-    QGProbeWsLaunch("trusted", application, options, settings, origin, __builtin_return_address(0));
-    %orig;
-}
-- (void)_handleUntrustedOpenRequestForApplication:(id)application options:(id)options activationSettings:(id)settings origin:(id)origin withResult:(id)result {
-    QGProbeWsLaunch("untrusted", application, options, settings, origin, __builtin_return_address(0));
-    %orig;
-}
-%end
-
 %ctor {
     %init;
     [QGConfig shared]; // warm up + register darwin observer
