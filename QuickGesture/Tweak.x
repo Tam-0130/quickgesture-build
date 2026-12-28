@@ -129,10 +129,39 @@ static inline void QGUdpLog(const char *msg) {
 #define QGProbe(fmt, ...) do {} while (0)
 #endif
 
+#pragma mark - System action catalog (v0.3.41, mirrors QGCompat.h)
+
+static NSDictionary *QGSystemActionInfo(NSString *value) {
+    static NSDictionary *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"vpn":             @[@"开关 VPN",     @"network"],
+            @"orientation":    @[@"切换方向锁定", @"lock.rotation"],
+            @"screenshot":     @[@"截屏",         @"camera.viewfinder"],
+            @"screenshotCopy": @[@"截屏并复制",   @"doc.on.clipboard"],
+            @"lockScreen":     @[@"锁屏",         @"lock.fill"],
+            @"controlCenter":  @[@"打开控制中心", @"slider.horizontal.3"],
+            @"notificationCenter": @[@"打开通知中心", @"bell.badge.fill"],
+            @"appSwitcher":    @[@"打开多任务",   @"square.stack.3d.up"],
+            @"flashlight":     @[@"开关手电筒",   @"flashlight.on.fill"],
+        };
+    });
+    return map[value];
+}
+static NSString *QGSystemActionName(NSString *value) {
+    NSArray *a = QGSystemActionInfo(value);
+    return a.count ? a[0] : nil;
+}
+static NSString *QGSystemActionSymbol(NSString *value) {
+    NSArray *a = QGSystemActionInfo(value);
+    return a.count > 1 ? a[1] : nil;
+}
+
 #pragma mark - Action model
 
 @interface QGAction : NSObject
-@property (nonatomic, copy) NSString *type;   // app / shortcut / url / camera
+@property (nonatomic, copy) NSString *type;   // app / shortcut / url / camera / system
 @property (nonatomic, copy) NSString *value;
 @property (nonatomic, copy) NSString *title;  // custom display name (optional)
 @property (nonatomic, copy) NSString *icon;   // custom SF Symbol name (optional)
@@ -156,6 +185,7 @@ static inline void QGUdpLog(const char *msg) {
 }
 - (NSString *)displayName {
     if (self.title.length) return self.title;
+    if ([self.type isEqualToString:@"system"]) return QGSystemActionName(self.value) ?: @"系统动作";
     if ([self.type isEqualToString:@"camera"]) {
         return (@{@"photo": @"拍照", @"video": @"录像", @"audio": @"录音",
                   @"switch": @"切换镜头", @"toggle": @"开关相机"}[self.value]) ?: @"隐私相机";
@@ -453,6 +483,18 @@ static void QGDumpURLOpeners(void) {
 
 @interface QGExecutor : NSObject
 + (void)executeAction:(QGAction *)action;
++ (void)runSystemAction:(NSString *)value;
++ (void)qg_sysScreenshot;
++ (void)qg_sysCopyScreenshot;
++ (UIImage *)qg_sysRenderScreen;
++ (void)qg_sysToggleVPN;
++ (void)qg_sysVPNFallback;
++ (void)qg_sysToggleOrientationLock;
++ (void)qg_sysLockScreen;
++ (void)qg_sysControlCenter;
++ (void)qg_sysNotificationCenter;
++ (void)qg_sysAppSwitcher;
++ (void)qg_sysFlashlight;
 + (void)openURL:(NSString *)urlString;
 + (void)launchApp:(NSString *)bundleID;
 + (void)launchAppViaFBS:(NSString *)bundleID;
@@ -460,6 +502,73 @@ static void QGDumpURLOpeners(void) {
 + (UIImage *)memIconForKey:(NSString *)key;
 + (void)storeIcon:(UIImage *)img forKey:(NSString *)key;
 @end
+
+#pragma mark - System action helpers (v0.3.41)
+
+// Resolved purely at runtime: no private headers, no hard framework link.
+@interface QGNEVPNManager : NSObject
++ (instancetype)sharedManager;
+@property (nonatomic, getter=isEnabled) BOOL enabled;
+- (void)loadFromPreferencesWithCompletionHandler:(void (^)(NSError *error))handler;
+- (void)saveToPreferencesWithCompletionHandler:(void (^)(NSError *error))handler;
+@end
+
+static id QGSysInstance(const char *name) {
+    Class c = objc_getClass(name);
+    if (!c) return nil;
+    @try {
+        if ([c respondsToSelector:@selector(sharedInstance)])
+            return ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedInstance));
+        if ([c respondsToSelector:@selector(sharedManager)])
+            return ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedManager));
+    } @catch (__unused NSException *e) {}
+    return nil;
+}
+static SEL QGSysFirstSel(id obj, NSArray<NSString *> *names) {
+    for (NSString *n in names) {
+        SEL s = NSSelectorFromString(n);
+        if (s && [obj respondsToSelector:s]) return s;
+    }
+    return NULL;
+}
+// Only called when the probe switch is on. Dump just the relevant selectors so
+// a device-specific class layout can be diagnosed from the UDP log.
+static void QGSysDump(id obj, const char *label) {
+    if (!obj || !QGProbeEnabled()) return;
+    QGProbe("sys %s class=%s", label, object_getClassName(obj));
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(object_getClass(obj), &n);
+    for (unsigned int i = 0; i < n; i++) {
+        const char *nm = sel_getName(method_getName(ms[i]));
+        if (nm && (strstr(nm, "lock") || strstr(nm, "creen") || strstr(nm, "resent") ||
+                   strstr(nm, "witcher") || strstr(nm, "enter") || strstr(nm, "lash") ||
+                   strstr(nm, "unnel") || strstr(nm, "ome")))
+            QGProbe("sys %s method: %s", label, nm);
+    }
+    free(ms);
+}
+// Fire the first available selector, adapting to 0/1/2 arguments by signature.
+// arg1 is passed as a 64-bit integer (covers BOOL/NSInteger/enum params).
+static BOOL QGSysFire(id obj, NSArray<NSString *> *cands, long long arg1) {
+    if (!obj) return NO;
+    for (NSString *n in cands) {
+        SEL s = NSSelectorFromString(n);
+        if (![obj respondsToSelector:s]) continue;
+        NSMethodSignature *sig = [obj methodSignatureForSelector:s];
+        NSUInteger argc = sig.numberOfArguments;
+        if (argc < 2 || argc > 4) continue;
+        @try {
+            if (argc == 2) ((void (*)(id, SEL))objc_msgSend)(obj, s);
+            else if (argc == 3) ((void (*)(id, SEL, long long))objc_msgSend)(obj, s, arg1);
+            else ((void (*)(id, SEL, long long, id))objc_msgSend)(obj, s, arg1, nil);
+            QGProbe("sys fired %s argc=%lu", n.UTF8String, (unsigned long)argc);
+            return YES;
+        } @catch (NSException *e) {
+            QGProbe("sys %s threw %s", n.UTF8String, e.name.UTF8String ?: "?");
+        }
+    }
+    return NO;
+}
 
 // prewarm the in-memory icon cache for every configured app (called from
 // QGConfig reload, runs off-main) so the panel opens with icons in place
@@ -663,10 +772,214 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
         [self launchApp:action.value];
     } else if ([action.type isEqualToString:@"camera"]) {
         [self runYsxj:action.value];
+    } else if ([action.type isEqualToString:@"system"]) {
+        [self runSystemAction:action.value];
     } else {
         [self openURL:action.value];
     }
 }
+#pragma mark - System action execution (v0.3.41)
+
++ (void)runSystemAction:(NSString *)value {
+    if (!value.length) return;
+    QGProbe("sys action %s", value.UTF8String ?: "?");
+    QGHaptic();
+    if ([value isEqualToString:@"screenshot"]) [self qg_sysScreenshot];
+    else if ([value isEqualToString:@"screenshotCopy"]) [self qg_sysCopyScreenshot];
+    else if ([value isEqualToString:@"vpn"]) [self qg_sysToggleVPN];
+    else if ([value isEqualToString:@"orientation"]) [self qg_sysToggleOrientationLock];
+    else if ([value isEqualToString:@"lockScreen"]) [self qg_sysLockScreen];
+    else if ([value isEqualToString:@"controlCenter"]) [self qg_sysControlCenter];
+    else if ([value isEqualToString:@"notificationCenter"]) [self qg_sysNotificationCenter];
+    else if ([value isEqualToString:@"appSwitcher"]) [self qg_sysAppSwitcher];
+    else if ([value isEqualToString:@"flashlight"]) [self qg_sysFlashlight];
+    else QGProbe("sys unknown action %s", value.UTF8String ?: "?");
+}
+
+// Pure-UIKit screen render (clipboard screenshot + screenshot fallback).
+// Gesture dispatch already runs on the main thread; rendering off-main is
+// unsafe, so bail instead of dispatching into a possible deadlock.
++ (UIImage *)qg_sysRenderScreen {
+    if (![NSThread isMainThread]) return nil;
+    @try {
+        UIScreen *s = [UIScreen mainScreen];
+        UIGraphicsImageRendererFormat *fmt = [UIGraphicsImageRendererFormat defaultFormat];
+        fmt.scale = MIN(s.scale, 2.0);
+        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:s.bounds.size format:fmt];
+        return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+            (void)ctx;
+            for (UIWindow *w in [UIApplication sharedApplication].windows) {
+                if (w.hidden || w.alpha < 0.01) continue;
+                [w drawViewHierarchyInRect:w.frame afterScreenUpdates:NO];
+            }
+        }];
+    } @catch (__unused NSException *e) {
+        QGProbe("sys render threw");
+        return nil;
+    }
+}
+
++ (void)qg_sysScreenshot {
+    UIApplication *app = [UIApplication sharedApplication];
+    @try {
+        // theapplewiki: SpringBoard itself owns -takeScreenshotAndEdit: since
+        // iOS 11; -takeScreenshot is the hardware-button path.
+        SEL s = QGSysFirstSel(app, @[@"takeScreenshotAndEdit:", @"takeScreenshot"]);
+        if (s) {
+            NSMethodSignature *sig = [app methodSignatureForSelector:s];
+            if (sig.numberOfArguments == 3) ((void (*)(id, SEL, BOOL))objc_msgSend)(app, s, NO);
+            else ((void (*)(id, SEL))objc_msgSend)(app, s);
+            QGProbe("sys screenshot via SpringBoard %s", sel_getName(s));
+            return;
+        }
+        id m = QGSysInstance("SBScreenshotManager");
+        QGSysDump(m, "SBScreenshotManager");
+        if (QGSysFire(m, @[@"saveScreenshots", @"takeScreenshot"], 0)) return;
+    } @catch (__unused NSException *e) {
+        QGProbe("sys screenshot threw");
+    }
+    UIImage *img = [self qg_sysRenderScreen];
+    if (img) {
+        UIImageWriteToSavedPhotosAlbum(img, nil, nil, NULL);
+        QGProbe("sys screenshot fallback: saved rendered image");
+    } else {
+        QGProbe("sys screenshot ALL PATHS FAILED");
+    }
+}
+
++ (void)qg_sysCopyScreenshot {
+    UIImage *img = [self qg_sysRenderScreen];
+    if (!img) { QGProbe("sys copy: render failed"); return; }
+    @try {
+        [[UIPasteboard generalPasteboard] setImage:img];
+        QGProbe("sys copy screenshot %.0fx%.0f", img.size.width, img.size.height);
+        QGHaptic();
+    } @catch (__unused NSException *e) {
+        QGProbe("sys copy: pasteboard threw");
+    }
+}
+
++ (void)qg_sysVPNFallback {
+    QGProbe("sys vpn fallback: opening VPN settings");
+    [self openURL:@"App-Prefs:root=VPN"];
+}
++ (void)qg_sysToggleVPN {
+    // NetworkExtension is not linked — load lazily, then use the public
+    // NEVPNManager API. SpringBoard may lack the VPN entitlement; in that
+    // case load/save returns an error and we open the VPN settings page.
+    dlopen("/System/Library/Frameworks/NetworkExtension.framework/NetworkExtension", RTLD_LAZY);
+    Class c = objc_getClass("NEVPNManager");
+    if (!c || ![c respondsToSelector:@selector(sharedManager)]) { [self qg_sysVPNFallback]; return; }
+    QGNEVPNManager *mgr = ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedManager));
+    if (!mgr) { [self qg_sysVPNFallback]; return; }
+    QGProbe("sys vpn manager=%s", object_getClassName(mgr));
+    if (![mgr respondsToSelector:@selector(loadFromPreferencesWithCompletionHandler:)] ||
+        ![mgr respondsToSelector:@selector(saveToPreferencesWithCompletionHandler:)]) {
+        [self qg_sysVPNFallback];
+        return;
+    }
+    [mgr loadFromPreferencesWithCompletionHandler:^(NSError *err) {
+        QGProbe("sys vpn load err=%s", err ? [err.localizedDescription UTF8String] : "nil");
+        if (err) { dispatch_async(dispatch_get_main_queue(), ^{ [self qg_sysVPNFallback]; }); return; }
+        BOOL wasOn = NO;
+        @try {
+            wasOn = mgr.isEnabled;
+            mgr.enabled = !wasOn;
+        } @catch (NSException *e) {
+            QGProbe("sys vpn enabled threw %s", e.name.UTF8String ?: "?");
+            dispatch_async(dispatch_get_main_queue(), ^{ [self qg_sysVPNFallback]; });
+            return;
+        }
+        [mgr saveToPreferencesWithCompletionHandler:^(NSError *e2) {
+            QGProbe("sys vpn save enabled=%d err=%s", (int)!wasOn, e2 ? [e2.localizedDescription UTF8String] : "nil");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (e2) { [self qg_sysVPNFallback]; return; }
+                id conn = nil;
+                @try { conn = [mgr valueForKey:@"connection"]; } @catch (__unused NSException *e) {}
+                QGSysDump(conn, "NEVPNConnection");
+                if (!conn) return;
+                if (wasOn) { QGSysFire(conn, @[@"stopVPNTunnel"], 0); return; }
+                SEL st = QGSysFirstSel(conn, @[@"startVPNTunnelWithOptions:andReturnError:", @"startVPNTunnelAndReturnError:"]);
+                if (!st) return;
+                NSMethodSignature *sig = [conn methodSignatureForSelector:st];
+                @try {
+                    if (sig.numberOfArguments == 4)
+                        ((BOOL (*)(id, SEL, id, NSError **))objc_msgSend)(conn, st, @{}, NULL);
+                    else if (sig.numberOfArguments == 3)
+                        ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(conn, st, NULL);
+                    QGProbe("sys vpn start fired %s", sel_getName(st));
+                } @catch (__unused NSException *e) { QGProbe("sys vpn start threw"); }
+            });
+        }];
+    }];
+}
+
++ (void)qg_sysToggleOrientationLock {
+    id m = QGSysInstance("SBOrientationLockManager");
+    QGSysDump(m, "SBOrientationLockManager");
+    if (!m) { QGProbe("sys orientation: manager missing"); return; }
+    SEL get = QGSysFirstSel(m, @[@"lockOverrideEnabled", @"isLocked", @"orientationLockEnabled"]);
+    BOOL on = NO;
+    @try { if (get) on = ((BOOL (*)(id, SEL))objc_msgSend)(m, get); } @catch (__unused NSException *e) {}
+    QGProbe("sys orientation current=%d get=%s", (int)on, get ? sel_getName(get) : "none");
+    SEL set = QGSysFirstSel(m, @[@"setLockOverrideEnabled:", @"setOrientationLockEnabled:", @"setLocked:"]);
+    if (set) {
+        @try {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(m, set, !on);
+            QGProbe("sys orientation set -> %d via %s", (int)!on, sel_getName(set));
+            return;
+        } @catch (__unused NSException *e) {}
+    }
+    if (QGSysFire(m, on ? @[@"unlock"] : @[@"lock"], 0)) return;
+    QGProbe("sys orientation ALL PATHS FAILED");
+}
+
++ (void)qg_sysLockScreen {
+    id m = QGSysInstance("SBLockScreenManager");
+    QGSysDump(m, "SBLockScreenManager");
+    if (QGSysFire(m, @[@"lockScreenFromSource:", @"lockScreenFromSource:options:", @"lockScreen", @"lock"], 1)) return;
+    QGProbe("sys lockScreen ALL PATHS FAILED");
+}
++ (void)qg_sysControlCenter {
+    id m = QGSysInstance("SBControlCenterController");
+    QGSysDump(m, "SBControlCenterController");
+    if (QGSysFire(m, @[@"presentAnimated:", @"presentControlCenter", @"showControlCenter", @"setPresented:animated:"], 1)) return;
+    QGProbe("sys controlCenter ALL PATHS FAILED");
+}
++ (void)qg_sysNotificationCenter {
+    id m = QGSysInstance("SBNotificationCenterController");
+    QGSysDump(m, "SBNotificationCenterController");
+    if (QGSysFire(m, @[@"presentAnimated:", @"presentNotificationCenter", @"showNotificationCenter"], 1)) return;
+    QGProbe("sys notificationCenter ALL PATHS FAILED");
+}
++ (void)qg_sysAppSwitcher {
+    for (NSString *cn in @[@"SBMainWorkspace", @"SBAppSwitcherController", @"SBFluidSwitcherGestureManager"]) {
+        id m = QGSysInstance(cn.UTF8String);
+        QGSysDump(m, cn.UTF8String);
+        if (QGSysFire(m, @[@"showAppSwitcher", @"presentAppSwitcher", @"showSwitcher"], 1)) return;
+    }
+    QGProbe("sys appSwitcher ALL PATHS FAILED");
+}
++ (void)qg_sysFlashlight {
+    dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+    Class c = objc_getClass("AVCaptureDevice");
+    if (!c) { QGProbe("sys flashlight: AVCaptureDevice missing"); return; }
+    @try {
+        id dev = ((id (*)(id, SEL, id))objc_msgSend)(c, sel_registerName("defaultDeviceWithMediaType:"), @"vide");
+        if (!dev || !((BOOL (*)(id, SEL))objc_msgSend)(dev, sel_registerName("hasTorch"))) {
+            QGProbe("sys flashlight: no torch device");
+            return;
+        }
+        ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(dev, sel_registerName("lockForConfiguration:"), NULL);
+        NSInteger mode = ((NSInteger (*)(id, SEL))objc_msgSend)(dev, sel_registerName("torchMode"));
+        ((void (*)(id, SEL, NSInteger))objc_msgSend)(dev, sel_registerName("setTorchMode:"), mode == 1 ? 0 : 1);
+        ((void (*)(id, SEL))objc_msgSend)(dev, sel_registerName("unlockForConfiguration"));
+        QGProbe("sys flashlight mode %ld -> %ld", (long)mode, mode == 1 ? 0L : 1L);
+    } @catch (__unused NSException *e) {
+        QGProbe("sys flashlight threw");
+    }
+}
+
 // In-process direct call into ysxj (both tweaks live in SpringBoard; the
 // ysxj:// URL path dies at LaunchServices before ever reaching the hook —
 // see 隐私相机手势触发方案调研.md). Selectors verified against
@@ -1178,6 +1491,8 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
         QGProbe("custom icon not found, falling back: %s", action.icon.UTF8String);
     }
     if ([action.type isEqualToString:@"camera"]) return [UIImage systemImageNamed:@"camera"];
+    if ([action.type isEqualToString:@"system"])
+        return [UIImage systemImageNamed:(QGSystemActionSymbol(action.value) ?: @"gearshape")];
     if ([action.type isEqualToString:@"app"] && action.value.length) {
         // v0.1.4 memory cache first — panel opens after the first are instant
         UIImage *mem = [QGExecutor memIconForKey:action.value];
@@ -1402,6 +1717,7 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
         // cache must not bypass it (user report: 图标自定义失效)
         UIImage *memImg = nil;
         if (action.icon.length) memImg = [UIImage systemImageNamed:action.icon];
+        else if ([action.type isEqualToString:@"system"]) memImg = [UIImage systemImageNamed:(QGSystemActionSymbol(action.value) ?: @"gearshape")];
         else if (action.value.length) memImg = [QGExecutor memIconForKey:action.value];
         if (memImg) {
             _img.image = memImg;

@@ -63,8 +63,9 @@
     [s addObject:addGroup];
     NSDictionary *entries = @{@"qgAddApp": @"添加 App",
                               @"qgAddURL": @"添加 URL Scheme",
-                              @"qgAddCam": @"添加隐私相机"};
-    for (NSString *mk in @[@"qgAddApp", @"qgAddURL", @"qgAddCam"]) {
+                              @"qgAddCam": @"添加隐私相机",
+                              @"qgAddSys": @"添加系统动作（VPN / 方向锁 / 截屏等）"};
+    for (NSString *mk in @[@"qgAddApp", @"qgAddURL", @"qgAddCam", @"qgAddSys"]) {
         PSSpecifier *b = [PSSpecifier preferenceSpecifierNamed:entries[mk]
                                                         target:self
                                                            set:NULL
@@ -149,6 +150,13 @@
         [self reloadSpecifiers];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+
+// v0.3.41: built-in system actions use the multi-select picker
+- (void)qgAddSys:(PSSpecifier *)spec {
+    QGSystemActionListController *vc = [[QGSystemActionListController alloc] initWithStyle:UITableViewStylePlain];
+    vc.actionsArray = [self actionsArray];
+    [self.navigationController pushViewController:vc animated:YES];
 }
 
 // Camera: create the action and open the editor to pick the sub-action;

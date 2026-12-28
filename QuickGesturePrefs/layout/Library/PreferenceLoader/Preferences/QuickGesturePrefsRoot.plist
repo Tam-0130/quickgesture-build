@@ -11,7 +11,7 @@
 		<key>detail</key>
 		<string>QuickGesturePrefs</string>
 		<key>icon</key>
-		<string>entry-icon@2x.png</string>
+		<string>QuickGestureIcon.png</string>
 		<key>isController</key>
 		<true/>
 		<key>label</key>

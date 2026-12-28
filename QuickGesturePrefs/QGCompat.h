@@ -232,6 +232,34 @@ static inline UITableView *QGControllerTableView(UIViewController *vc) {
 @interface QGIconGestureListController : UITableViewController
 @end
 
+// v0.3.41: built-in system actions. The tweak side has an equivalent
+// catalog (Tweak.x) — keep values/order in sync when adding new entries.
+@interface QGSystemActionListController : UITableViewController
+@property (nonatomic, strong) NSMutableArray *actionsArray;
+@end
+
+static inline NSArray<NSDictionary *> *QGSystemActionCatalog(void) {
+    return @[
+        @{@"value": @"vpn",             @"name": @"开关 VPN",       @"detail": @"切换系统 VPN 连接；无权限时打开 VPN 设置", @"symbol": @"network"},
+        @{@"value": @"orientation",    @"name": @"切换方向锁定",   @"detail": @"开/关竖排方向锁定（控制中心同款）",       @"symbol": @"lock.rotation"},
+        @{@"value": @"screenshot",     @"name": @"截屏",           @"detail": @"调用系统截屏并保存到照片",               @"symbol": @"camera.viewfinder"},
+        @{@"value": @"screenshotCopy", @"name": @"截屏并复制",     @"detail": @"截取当前屏幕并放入剪贴板",             @"symbol": @"doc.on.clipboard"},
+        @{@"value": @"lockScreen",     @"name": @"锁屏",           @"detail": @"立即锁定屏幕",                       @"symbol": @"lock.fill"},
+        @{@"value": @"controlCenter",   @"name": @"打开控制中心",   @"detail": @"下拉呼出控制中心",                   @"symbol": @"slider.horizontal.3"},
+        @{@"value": @"notificationCenter", @"name": @"打开通知中心", @"detail": @"呼出通知中心",                     @"symbol": @"bell.badge.fill"},
+        @{@"value": @"appSwitcher",     @"name": @"打开多任务",     @"detail": @"呼出 App 切换器",                   @"symbol": @"square.stack.3d.up"},
+        @{@"value": @"flashlight",      @"name": @"开关手电筒",     @"detail": @"切换后置手电筒",                     @"symbol": @"flashlight.on.fill"},
+    ];
+}
+static inline NSDictionary *QGSystemActionInfo(NSString *value) {
+    for (NSDictionary *d in QGSystemActionCatalog())
+        if ([d[@"value"] isEqualToString:value]) return d;
+    return nil;
+}
+static inline NSString *QGSystemActionName(NSString *value) {
+    return QGSystemActionInfo(value)[@"name"];
+}
+
 @interface QGPrefsConfig : NSObject
 @property (nonatomic, strong) NSMutableDictionary *config;
 + (instancetype)shared;
@@ -250,8 +278,9 @@ static inline NSString *QGActionLabel(NSDictionary *a) {
     NSString *t = a[@"title"];
     if (t.length) return t;
     NSString *v = a[@"value"];
-    if (v.length) return v;
     NSString *ty = a[@"type"];
+    if ([ty isEqualToString:@"system"]) return QGSystemActionName(v) ?: @"系统动作（未设置）";
+    if (v.length) return v;
     if ([ty isEqualToString:@"camera"]) return @"隐私相机（未设置）";
     if ([ty isEqualToString:@"shortcut"]) return @"快捷指令（未设置）";
     if ([ty isEqualToString:@"url"]) return @"URL Scheme（未设置）";
