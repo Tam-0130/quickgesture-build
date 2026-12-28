@@ -88,6 +88,7 @@ enum {
 - (NSArray *)specifiers;
 - (void)setSpecifiers:(NSArray *)specifiers;
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath;
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath;
 @end
 
 // ===== cells (v0.3.13: ScreenCore-style custom cells) =====

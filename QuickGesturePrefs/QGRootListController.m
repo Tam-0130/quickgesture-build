@@ -78,7 +78,7 @@
                                                         edit:Nil];
     [dbg setProperty:@"debugZoneToggle" forKey:@"gestureKey"];
     [dbg setProperty:[self debugZoneSubtitle] forKey:@"subtitle"];
-    [dbg setProperty:@"点击切换：开启后在屏幕上以红色半透明高亮显示左右角落触发区域，并以黄线标出各分段阈值百分比。仅用于调试，不影响触摸。" forKey:@"footerText"];
+    [dbg setProperty:@"点击本行或右侧开关切换：开启后以红色半透明高亮显示左右角落触发区域，并以黄线标出各分段阈值百分比；调整区域滑杆时实时更新。仅用于调试，不影响触摸。" forKey:@"footerText"];
     [s addObject:dbg];
 
     PSSpecifier *iconGGroup = [PSSpecifier groupSpecifierWithName:@"主屏图标手势"];
@@ -170,6 +170,25 @@
     return spec;
 }
 
+// v0.3.38: PSLinkCell draws a ">" disclosure indicator because the row needs
+// a detail class to stay selectable. Replace it with a real switch LOOK while
+// keeping row-selection as the reliable toggle path (custom-cell hit-testing
+// is poisoned by PreferenceLoader on this device). The UISwitch is read-only:
+// taps anywhere on the row — including the switch — go to didSelectRowAtIndexPath.
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
+    @try { [super tableView:tableView willDisplayCell:cell forRowAtIndexPath:indexPath]; } @catch (NSException *e) {}
+    PSSpecifier *spec = QGSpecifierAtIndexPath(self.specifiers, indexPath);
+    if (![[spec propertyForKey:@"gestureKey"] isEqualToString:@"debugZoneToggle"]) return;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : nil;
+    if (!sw) {
+        sw = [UISwitch new];
+        sw.userInteractionEnabled = NO; // visual indicator only — row tap toggles
+        cell.accessoryView = sw;
+    }
+    sw.on = [QGPrefsConfig.shared.config[@"debugZone"] boolValue];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     PSSpecifier *spec = QGSpecifierAtIndexPath(self.specifiers, indexPath);
     NSString *key = [spec propertyForKey:@"gestureKey"];
@@ -186,6 +205,9 @@
         [QGPrefsConfig.shared save]; // darwin notify -> tweak refreshes overlay
         [spec setProperty:[self debugZoneSubtitle] forKey:@"subtitle"];
         QGPROBE("debugZone toggle -> %d", (int)!on);
+        // immediate visual feedback even if reloadRows reuses the cell
+        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+        if ([cell.accessoryView isKindOfClass:[UISwitch class]]) ((UISwitch *)cell.accessoryView).on = !on;
         [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
         return;
     }

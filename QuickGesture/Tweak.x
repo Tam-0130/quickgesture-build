@@ -207,6 +207,13 @@ static void QGConfigReloaded(CFNotificationCenterRef center, void *observer, CFS
     dispatch_async(dispatch_get_main_queue(), ^{
         [[QGConfig shared] reload];
         QGZoneDebugRefresh();
+        // v0.3.38: second pass after the atomic config.json write settles, so
+        // a notification racing ahead of the file can never leave the overlay
+        // hidden or drawn with stale zone parameters.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [[QGConfig shared] reload];
+            QGZoneDebugRefresh();
+        });
     });
 }
 
@@ -288,15 +295,18 @@ static void QGConfigReloaded(CFNotificationCenterRef center, void *observer, CFS
         }
         return;
     }
-    if (![json isEqualToString:_lastRawJson ?: @""]) {
+    BOOL changed = ![json isEqualToString:_lastRawJson ?: @""];
+    if (changed) {
         QGProbe("config ensureFresh: changed len=%lu, reparsing", (unsigned long)json.length);
     }
     [self parseConfigJson:json];
-    // v0.3.37: refresh the debug overlay whenever the config key flips, even
-    // if the darwin notification was dropped during respring network churn
+    // v0.3.38: whenever the config actually changed AND the overlay should be
+    // on, redraw it. This keeps the red zones / yellow threshold lines in sync
+    // with slider edits even if a darwin notification was missed, and self-heals
+    // the overlay after a notification that raced ahead of config.json.
     static int lastZoneDebugOn = -1;
     int on = [self.root[@"debugZone"] boolValue] ? 1 : 0;
-    if (on != lastZoneDebugOn) {
+    if (on != lastZoneDebugOn || (changed && on)) {
         lastZoneDebugOn = on;
         dispatch_async(dispatch_get_main_queue(), ^{ QGZoneDebugRefresh(); });
     }

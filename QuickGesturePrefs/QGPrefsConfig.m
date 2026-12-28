@@ -43,13 +43,16 @@ static NSString * const kConfigKey = @"config";
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     CFPreferencesSetAppValue((__bridge CFStringRef)kConfigKey, (__bridge CFStringRef)json, (__bridge CFStringRef)kPrefsBundleID);
     CFPreferencesAppSynchronize((__bridge CFStringRef)kPrefsBundleID);
-    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)kDarwinName, NULL, NULL, YES);
     // v0.3.3: CFPreferences reads go permanently nil inside SpringBoard on this
     // device (probes: every gesture-thread read nil) — write a plain JSON copy
     // to a fixed path that the tweak reads directly (same dir as iconcache2,
     // which already works from this process)
+    // v0.3.38: the file MUST land BEFORE the darwin notification. Posting first
+    // made SpringBoard reload the stale JSON, so the zone overlay was hidden (or
+    // drawn with old params) on every slider/save until the row was tapped again.
     [[NSFileManager defaultManager] createDirectoryAtPath:@"/var/mobile/Library/QuickGesture" withIntermediateDirectories:YES attributes:nil error:nil];
     [data writeToFile:@"/var/mobile/Library/QuickGesture/config.json" atomically:YES];
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge CFStringRef)kDarwinName, NULL, NULL, YES);
     // keep the icon cache warm for every app referenced by the config
     [self cacheIconsForConfiguredApps];
 }
