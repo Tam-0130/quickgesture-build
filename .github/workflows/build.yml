@@ -5,6 +5,12 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+# A rapid second push must not leave an older build to publish/clobber the
+# release after the newer one.
+concurrency:
+  group: qg-build-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-15-intel

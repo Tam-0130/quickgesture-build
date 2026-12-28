@@ -426,6 +426,7 @@ static void QGConfigReloaded(CFNotificationCenterRef center, void *observer, CFS
 
 // one-shot: dump URL-opening related methods to find a working openURL path
 static void QGDumpURLOpeners(void) {
+    if (!QGProbeEnabled()) return; // v0.3.39: diagnostics obey the probe switch
     static BOOL done = NO;
     if (done) return;
     done = YES;
@@ -507,6 +508,9 @@ static void QGPrewarmIcons(NSDictionary *root) {
 // v0.2.0 runtime scan: find which class actually owns
 // activateApplication:fromIcon:... (SBMainWorkspace instance does NOT respond)
 static void QGScanLaunchAPIs(void) {
+    // v0.3.39: two full objc_copyClassList scans at +4s/+30s used to run on
+    // every boot even with probes off. Only do the work when logging is on.
+    if (!QGProbeEnabled()) return;
     @try {
         SEL target = sel_registerName("activateApplication:fromIcon:location:activationSettings:actions:");
         unsigned int num = 0;
@@ -540,8 +544,12 @@ static void QGHaptic(void); // defined below (corner dispatch section)
 
 // v0.1.3 launch throttle — see launchApp:
 static int g_fbsInFlight = 0;
-static NSString *g_pendingLaunchBid = nil;
 static double g_lastFbsFireTime = -999.0;
+// v0.3.39: stable lock object. The old code used @synchronized(QGLaunchLock())
+// / @synchronized(g_pendingLaunchBid), i.e. locking on the variable being
+// protected (nil initially → no lock at all, and the identity changed on
+// every assignment). Keep every read/write of g_activeLaunch under this lock.
+#define QGLaunchLock() ([QGExecutor class])
 
 // v0.2.5 ScreenCore alignment: the sc-launch probe hook captures the location
 // string and SBActivationSettings object ScreenCore actually passes; our Tier 0
@@ -866,14 +874,12 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
                     double tFbs0 = CACurrentMediaTime();
                     g_lastFbsFireTime = tFbs0;
                     g_fbsInFlight++;
-                    // firing supersedes any queued request (current intent is newer)
-                    @synchronized(g_pendingLaunchBid) { g_pendingLaunchBid = nil; }
+                    // v0.3.39: removed the g_pendingLaunchBid queue — it was
+                    // dead code (never assigned anywhere) guarded by a nil lock.
+                    // The 800ms retry in launchApp: already covers queued launches.
                     ((void (*)(id, SEL, id, id, id))objc_msgSend)(svc, sel3, bundleID, @{}, ^(NSError *err, BOOL ok) {
                         g_fbsInFlight--;
                         QGProbe("fbs3 result ok=%d err=%s dt=%.0fms inflight=%d", (int)ok, err ? [err.localizedDescription UTF8String] : "nil", (CACurrentMediaTime() - tFbs0) * 1000.0, g_fbsInFlight);
-                        NSString *pending = nil;
-                        @synchronized(g_pendingLaunchBid) { pending = g_pendingLaunchBid; g_pendingLaunchBid = nil; }
-                        if (pending.length) dispatch_async(dispatch_get_main_queue(), ^{ [QGExecutor launchApp:pending]; });
                     });
                     return;
                 } @catch (NSException *e) {
@@ -973,7 +979,7 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     //    sequence of gestures still reaches its target (v0.0.53: previously
     //    every later launch was silently skipped)
     static NSString *g_activeLaunch = nil;
-    @synchronized(g_activeLaunch) {
+    @synchronized(QGLaunchLock()) {
         if (g_activeLaunch) {
             if ([g_activeLaunch isEqualToString:bundleID]) {
                 QGProbe("launch skipped dup: %s already in flight", bundleID.UTF8String);
@@ -1005,12 +1011,12 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
             } @catch (NSException *e) {
                 QGProbe("ls exception: %s", e.name.UTF8String);
             } @finally {
-                @synchronized(g_activeLaunch) { g_activeLaunch = nil; }
+                @synchronized(QGLaunchLock()) { g_activeLaunch = nil; }
             }
         });
         return;
     }
-    @synchronized(g_activeLaunch) { g_activeLaunch = nil; }
+    @synchronized(QGLaunchLock()) { g_activeLaunch = nil; }
     QGProbe("launch ALL TIERS FAILED: %s", bundleID.UTF8String);
     QGLog(@"launch failed: %@", bundleID);
 }
@@ -2774,6 +2780,7 @@ static void QGZoneDebugRefresh(void) {
             NSClassFromString(@"SBFluidSwitcherViewController") ? "YES" : "NO");
     // dump real window/view class names after SpringBoard settles
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!QGProbeEnabled()) return; // v0.3.39: boot diagnostics only with the switch on
         for (UIWindow *w in [UIApplication sharedApplication].windows) {
             QGProbe("win: %s %.0fx%.0f", class_getName(w.class), w.bounds.size.width, w.bounds.size.height);
             for (UIView *v in w.subviews)
