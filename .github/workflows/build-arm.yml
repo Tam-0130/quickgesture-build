@@ -3,15 +3,13 @@ name: Build QuickGesture (arm64 runner)
 # v0.3.39: experimental ARM runner build — manual only. Running on every push
 # doubled CI time and force-pushed the artifacts-arm orphan branch each time.
 on:
-  push:
-    branches: [main, master]
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: macos-15
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -44,19 +42,6 @@ jobs:
             grep -E "error:|Error [0-9]+|clang: |ld: |make\[" /tmp/qg-build-arm.log | head -40 | while IFS= read -r line; do
               echo "::error::${line//%/%25}"
             done
-          fi
-
-      - name: Publish build log
-        if: failure()
-        run: |
-          if [ -f /tmp/qg-build-arm.log ]; then
-            git config user.name "QuickGesture CI"
-            git config user.email "ci@local"
-            git checkout -B ci-logs
-            cp /tmp/qg-build-arm.log build-arm.log
-            git add -f build-arm.log
-            git commit -q -m "build log $GITHUB_SHA" || true
-            git push -f origin HEAD:ci-logs
           fi
 
       - name: Upload deb
