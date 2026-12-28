@@ -6,6 +6,23 @@
 #import <string.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import <stdint.h>
+
+// v0.3.45: Darwin notification state is the only way to read the hardware
+// ringer-switch state without holding the SBRingerControl instance.
+#if __has_include(<notify.h>)
+#import <notify.h>
+#else
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int notify_register_check(const char *name, int *out_token);
+extern int notify_get_state(int token, uint64_t *state);
+extern int notify_cancel(int token);
+#ifdef __cplusplus
+}
+#endif
+#endif
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
@@ -785,6 +802,73 @@ static void QGSysDumpAll(id obj, const char *label, int limit) {
     free(ms);
 }
 
+#pragma mark - Ringer switch / power-button helpers (v0.3.45)
+
+// Ding (iOS 13-16.5) proved SBRingerControl has NO +sharedInstance on iOS 16+:
+// SpringBoard owns the one instance created by -initWithBannerManager:soundController:.
+// %hook below caches it; SBVolumeControl's ringerControl ivar is the backup.
+static id g_qgRingerControl = nil;
+static void QGSetRingerControl(id c) {
+    if (c) { g_qgRingerControl = c; QGProbe("sys mute cached SBRingerControl"); }
+}
+static id QGRingerControl(void) {
+    if (g_qgRingerControl) return g_qgRingerControl;
+    id vol = QGSysInstance("SBVolumeControl");
+    if (!vol) {
+        Class c = objc_getClass("SBVolumeControl");
+        if (c && [c respondsToSelector:NSSelectorFromString(@"sharedVolumeControl")])
+            vol = ((id (*)(id, SEL))objc_msgSend)(c, NSSelectorFromString(@"sharedVolumeControl"));
+    }
+    @try {
+        id r = [vol valueForKey:@"ringerControl"];
+        if (r) { g_qgRingerControl = r; QGProbe("sys mute found via SBVolumeControl"); }
+    } @catch (__unused NSException *e) {}
+    return g_qgRingerControl;
+}
+// Read the actual silent-switch state: instance getter first, then the Darwin
+// notification state (1 = silent, 0 = ring on the iOS 17 builds we probed).
+static BOOL QGRingerMuted(BOOL *outVal) {
+    id rc = QGRingerControl();
+    if (QGSysGetBool(rc, @[@"isRingerMuted", @"_accessibilityIsRingerMuted", @"ringerMuted"], outVal))
+        return YES;
+    int token = 0;
+    uint64_t state = 0;
+    if (notify_register_check("com.apple.springboard.ringerstate", &token) == 0 &&
+        notify_get_state(token, &state) == 0) {
+        notify_cancel(token);
+        *outVal = (state != 0);
+        QGProbe("sys mute darwin state=%llu -> muted=%d", state, (int)*outVal);
+        return YES;
+    }
+    if (token) notify_cancel(token);
+    return NO;
+}
+// Print only the methods whose selector contains a keyword, with encodings.
+static void QGSysDumpMatching(id obj, const char *label, const char *needle, int limit) {
+    if (!obj || !QGProbeEnabled() || !needle) return;
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(object_getClass(obj), &n);
+    int shown = 0;
+    for (unsigned int i = 0; i < n && shown < limit; i++) {
+        const char *nm = sel_getName(method_getName(ms[i]));
+        if (!nm || !strcasestr(nm, needle)) continue;
+        QGProbe("sys %s match[%s]: %s enc=%s", label, needle, nm,
+                method_getTypeEncoding(ms[i]) ?: "?");
+        shown++;
+    }
+    free(ms);
+    QGProbe("sys %s match[%s] count=%d", label, needle, shown);
+}
+// YES = display is on; NO = we simply cannot read the state.
+static BOOL QGSysScreenOn(BOOL *outVal) {
+    NSArray *getters = @[@"isScreenOn", @"screenIsOn", @"isDisplayOn"];
+    id ua = QGSysInstance("SBUserAgent");
+    if (QGSysGetBool(ua, getters, outVal)) return YES;
+    id bc = QGSysInstance("SBBacklightController");
+    if (QGSysGetBool(bc, getters, outVal)) return YES;
+    return NO;
+}
+
 #pragma mark - VPN respring restore (v0.3.44)
 // SpringBoard is killed without a reliable "about to respring" hook, so we
 // cannot snapshot state at shutdown. Instead we persist the config that
@@ -1324,51 +1408,70 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
 }
 
 + (void)qg_sysLockScreen {
-    id m = QGSysInstance("SBLockScreenManager");
-    QGSysDump(m, "SBLockScreenManager");
-    // v0.3.43: the dump shows iOS 17 uses -lockUIFromSource:withOptions:, not
-    // -lockScreenFromSource:. NSInvocation adapts int/id/block parameters.
-    if (m) {
-        BOOL locked = NO;
-        QGSysGetBool(m, @[@"isUILocked", @"isLockScreenActive"], &locked);
-        NSArray *names = @[@"lockUIFromSource:withOptions:",
-                           @"lockUIFromSource:withOptions:completion:",
-                           @"_lockUI", @"remoteLock:",
-                           @"lockScreenFromSource:", @"lockScreenFromSource:options:",
-                           @"lockScreen", @"lock"];
-        if (QGSysTry(m, names, @[@1, [NSNull null], [NSNull null]], "lockScreen")) {
-            BOOL after = locked;
-            QGSysGetBool(m, @[@"isUILocked", @"isLockScreenActive"], &after);
-            QGProbe("sys lockScreen verify locked=%d -> %d", (int)locked, (int)after);
-        }
+    // v0.3.45: "like pressing the power button once" = lock UI AND dim the
+    // display. -lockUIFromSource:withOptions: only locks the UI (the screen
+    // stays on), so it is now the LAST resort instead of the first call.
+    id app = [UIApplication sharedApplication];
+    BOOL on = YES;
+    BOOL have = QGSysScreenOn(&on);
+    QGProbe("sys lockScreen begin screenOn=%d have=%d", (int)on, (int)have);
+
+    // Path A: SpringBoard's own sleep-button simulation (Sentinel uses it).
+    NSString *primary = QGSysTry(app, @[@"_simulateLockButtonPress",
+                                        @"_simulateSleepButtonPress",
+                                        @"simulateLockButtonPress"], @[], "lockScreen power");
+    // Path B: SBUserAgent -lockAndDimDevice = lock + dim in one call.
+    if (!primary) {
+        id ua = QGSysInstance("SBUserAgent");
+        QGSysDump(ua, "SBUserAgent");
+        primary = QGSysTry(ua, @[@"lockAndDimDevice", @"lockDeviceAndDim"],
+                           @[], "lockScreen useragent");
     }
-    // v0.3.44: locking the UI alone leaves the display ON. Dim the backlight
-    // with the same SpringBoard path the sleep button uses. Never return after
-    // the UI lock, otherwise this whole block is dead code.
-    NSArray *dimClasses = @[@"SBBacklightController", @"SBUserAgent", @"SBSleepController",
-                            @"SBIdleTimerService", @"SBDisplayManager"];
-    NSArray *dimSels = @[@"setBacklightFactor:source:", @"_setBacklightFactor:source:",
-                         @"lockAndDimDevice", @"lockAndDimDeviceForReason:",
-                         @"setBacklightFactor:", @"setScreenAsleep:",
-                         @"dimScreen", @"turnOffScreen", @"sleep"];
-    BOOL dimmed = NO;
-    for (NSString *cn in dimClasses) {
-        id b = QGSysInstance(cn.UTF8String);
-        if (!b) b = (id)objc_getClass(cn.UTF8String); // class-method fallback
-        if (!b) continue;
-        QGSysDump(b, cn.UTF8String);
-        if (QGSysTry(b, dimSels, @[@0, @1, [NSNull null]], "lockScreen dim")) {
-            QGProbe("sys lockScreen dim via %s", cn.UTF8String);
-            dimmed = YES;
-            break;
-        }
-        QGSysDumpAll(b, cn.UTF8String, 60); // exact selector list for the log
+    // Path C: the hardware-button interaction that actually performs sleep.
+    if (!primary) {
+        id bi = QGSysInstance("SBSleepWakeHardwareButtonInteraction");
+        QGSysDump(bi, "SBSleepWakeHardwareButtonInteraction");
+        primary = QGSysTry(bi, @[@"_performSleep"], @[], "lockScreen interaction");
     }
-    if (!dimmed) {
-        QGProbe("sys lockScreen dim ALL PATHS FAILED");
-        QGSysDumpAll(m, "SBLockScreenManager", 60);
+    QGProbe("sys lockScreen primary=%s", primary ? primary.UTF8String : "none");
+
+    // Probe-gated selector inventory so a miss is diagnosable in one round.
+    QGSysDumpMatching(app, "SpringBoard", "lock", 30);
+    QGSysDumpMatching(app, "SpringBoard", "sleep", 30);
+    QGSysDumpMatching(app, "SpringBoard", "dim", 30);
+    id bc = QGSysInstance("SBBacklightController");
+    QGSysDump(bc, "SBBacklightController");
+
+    // Verify on the next runloop turn; only escalate if the display is still on.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        BOOL after = YES;
+        BOOL h = QGSysScreenOn(&after);
+        QGProbe("sys lockScreen verify screenOn=%d -> %d have=%d", (int)on, (int)after, (int)h);
+        if (h && !after) { QGProbe("sys lockScreen display off OK"); return; }
+        id b = QGSysInstance("SBBacklightController");
+        if (b) {
+            QGSysDumpAll(b, "SBBacklightController", 80);
+            NSString *f = QGSysTry(b, @[@"setBacklightFactor:source:",
+                                        @"_setBacklightFactor:source:"],
+                                   @[@0, @15], "lockScreen dimfallback");
+            if (!f) {
+                void (^done)(void) = ^{ QGProbe("sys lockScreen backlight anim done"); };
+                f = QGSysTry(b, @[@"_animateBacklightToFactor:duration:source:silently:completion:"],
+                             @[@0, @0.15, @15, @1, done], "lockScreen dimanim");
+            }
+            if (!f) f = QGSysTry(b, @[@"setScreenAsleep:", @"turnOffScreen", @"sleep"],
+                                 @[@1], "lockScreen dimfallback");
+            QGProbe("sys lockScreen dimfallback=%s", f ? f.UTF8String : "none");
+        }
+        id ua2 = QGSysInstance("SBUserAgent");
+        if (ua2) QGSysTry(ua2, @[@"lockAndDimDevice", @"dimScreen:"], @[@1], "lockScreen dimfallback2");
+        // Absolute last resort: UI lock only (known to leave the display on).
+        id m = QGSysInstance("SBLockScreenManager");
+        if (m) QGSysTry(m, @[@"lockUIFromSource:withOptions:"],
+                        @[@1, [NSNull null]], "lockScreen uilocklast");
         QGSysDumpClasses("Backlight");
-    }
+    });
 }
 + (void)qg_sysControlCenter {
     id m = QGSysInstance("SBControlCenterController");
@@ -1426,69 +1529,73 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
 // AVSystemController "RingerMute" attribute (the same path the mute switch
 // uses). Read the current attribute first so the action is a real toggle.
 + (void)qg_sysToggleMute {
-    dlopen("/System/Library/PrivateFrameworks/Celestial.framework/Celestial", RTLD_LAZY);
-    Class c = objc_getClass("AVSystemController");
-    id av = nil;
-    @try {
-        if (c && [c respondsToSelector:@selector(sharedAVSystemController)])
-            av = ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedAVSystemController));
-    } @catch (__unused NSException *e) {}
-    QGSysDump(av, "AVSystemController");
-    static BOOL qgRingerMuted = NO;
-    BOOL want = !qgRingerMuted; // YES = mute
-    BOOL attempted = NO;
-    // v0.3.43 proved -setAttribute:forKey:error: rejects RingerMute with
-    // "unsupported attribute" on iOS 17, and -toggleActiveCategoryMuted only
-    // mutes the current playback category. Look for the real SpringBoard
-    // ringer-switch controller first, verifying its getter actually flips.
-    NSArray *sels = @[@"toggleRingerSwitch", @"toggleMute", @"toggleRingerMute",
-                      @"toggleSilentMode", @"setRingerMuted:", @"setMuted:",
-                      @"setSilentMode:", @"setRingerSwitchEnabled:", @"setRingerSwitchState:"];
-    NSArray *getters = @[@"isMuted", @"isRingerMuted", @"ringerMute", @"silentMode",
-                         @"isRingerMuteEnabled"];
-    for (NSString *cn in @[@"SBRingerControl", @"SBVolumeController", @"SBMediaController",
-                            @"SBRingerHardwareButton", @"SBRingerController",
-                            @"SBRingerHUDViewController"]) {
+    // v0.3.45: the "silent switch" is a hardware state owned by SpringBoard,
+    // NOT a ringtone volume. Celestial's RingerMute attribute is gone on iOS 17
+    // ("unsupported attribute") and setVolumeTo:forCategory: only changes a
+    // volume slider, which is exactly what the user did NOT want. All volume
+    // code was removed; we now flip the real ringer state and verify it.
+    id rc = QGRingerControl();
+    id app = [UIApplication sharedApplication];
+    QGProbe("sys mute begin control=%s app=%s", rc ? object_getClassName(rc) : "nil",
+            app ? object_getClassName(app) : "nil");
+    if (rc) QGSysDump(rc, "SBRingerControl");
+    BOOL before = NO;
+    BOOL have = QGRingerMuted(&before);
+    BOOL want = have ? !before : YES; // YES = silent
+    QGProbe("sys mute state muted=%d have=%d -> want=%d", (int)before, (int)have, (int)want);
+
+    // Path A: SBRingerControl instance (Ding/SingleMute prove these selectors).
+    if (rc) {
+        NSString *f = QGSysTry(rc, @[@"setRingerMuted:", @"setMuted:",
+                                     @"setRingerSwitchEnabled:", @"setSilentMode:"],
+                               @[@(want), @1, [NSNull null]], "mute control");
+        if (f) {
+            BOOL after = before;
+            BOOL okget = QGSysGetBool(rc, @[@"isRingerMuted", @"_accessibilityIsRingerMuted",
+                                            @"ringerMuted"], &after);
+            QGProbe("sys mute control verify %d -> %d have=%d", (int)before, (int)after, (int)okget);
+            if (okget && after == want) { QGProbe("sys mute success via control -> %d", (int)want); return; }
+            BOOL after2 = before;
+            if (QGRingerMuted(&after2) && after2 == want) {
+                QGProbe("sys mute success via control (darwin) -> %d", (int)want);
+                return;
+            }
+        }
+    }
+    // Path B: SpringBoard's ringer-state handler, called by Sentinel to mute.
+    // arg1 == 0 means silent, 1 means ring; withVisuals shows the silent pill,
+    // updatePreferenceRegister keeps the preference register in sync.
+    int state = want ? 0 : 1;
+    NSString *f2 = QGSysTry(app, @[@"_updateRingerState:withVisuals:updatePreferenceRegister:"],
+                            @[@(state), @1, @1], "mute ringerstate");
+    if (f2) {
+        BOOL after = before;
+        BOOL okget = QGRingerMuted(&after);
+        QGProbe("sys mute ringerstate verify %d -> %d have=%d", (int)before, (int)after, (int)okget);
+        if (!okget || after == want) {
+            QGProbe("sys mute success via ringerstate -> %d", (int)want);
+            return;
+        }
+    }
+    // Path C: older SpringBoard-side ringer owners (iOS <= 15).
+    for (NSString *cn in @[@"SBMediaController", @"SBVolumeController",
+                            @"SBRingerHUDController", @"SBRingerController"]) {
         id m = QGSysInstance(cn.UTF8String) ?: (id)objc_getClass(cn.UTF8String);
         if (!m) continue;
         QGSysDump(m, cn.UTF8String);
-        BOOL before = NO;
-        BOOL have = QGSysGetBool(m, getters, &before);
-        if (QGSysTry(m, sels, @[@(want), @1, [NSNull null]], "mute")) {
-            attempted = YES;
-            BOOL after = before;
-            QGSysGetBool(m, getters, &after);
-            QGProbe("sys mute %s verify %d -> %d have=%d", cn.UTF8String,
-                    (int)before, (int)after, (int)have);
-            if (after != before || !have) { qgRingerMuted = want; return; }
+        if (QGSysTry(m, @[@"setRingerMuted:", @"toggleRingerMute", @"toggleMute",
+                          @"toggleRingerSwitch"],
+                     @[@(want), @1, [NSNull null]], "mute fallback")) {
+            QGProbe("sys mute fallback fired on %s (unverified)", cn.UTF8String);
+            return;
         }
     }
-    // Celestial volume path: setting the ringtone category volume to 0 is the
-    // iOS 17 equivalent of flipping the silent switch (Celestial no longer
-    // exposes the RingerMute attribute). Firing alone is NOT proof, so the
-    // diagnostic dump below still runs.
-    if (av) {
-        float vol = qgRingerMuted ? 0.7f : 0.0f;
-        NSNumber *v = @(vol);
-        NSString *fired = QGSysTry(av, @[@"setVolumeTo:forCategory:retainFullMute:"],
-                                   @[v, @"Ringtone", @1], "mute volume");
-        if (!fired) fired = QGSysTry(av, @[@"setVolumeForRouteTo:forCategory:mode:route:deviceIdentifier:andRouteSubtype:"],
-                                     @[v, @"Ringtone", [NSNull null], [NSNull null],
-                                       [NSNull null], [NSNull null]], "mute volume");
-        if (fired) {
-            attempted = YES;
-            QGSysTry(av, @[@"postFullMuteDidChangeNotification:"], @[[NSNull null]], "mute notify");
-            qgRingerMuted = want;
-            QGProbe("sys mute volume fired (unverified) volume=%.2f muted=%d volsel=%s",
-                    vol, (int)qgRingerMuted, fired.UTF8String);
-        }
-    }
-    if (!attempted) QGProbe("sys mute ALL PATHS FAILED");
-    // Always emit the exact selector inventory with the probe on: if the
-    // volume path is a no-op, one more log pins down the real iOS 17 API.
-    if (av) QGSysDumpAll(av, "AVSystemController", 80);
-    id rc = QGSysInstance("SBRingerControl") ?: (id)objc_getClass("SBRingerControl");
-    if (rc) QGSysDumpAll(rc, "SBRingerControl", 80);
+    QGProbe("sys mute ALL PATHS FAILED");
+    // Exact selector inventory for the next round, probe-gated.
+    QGSysDumpMatching(app, "SpringBoard", "ringer", 40);
+    QGSysDumpMatching(app, "SpringBoard", "mute", 40);
+    QGSysDumpMatching(app, "SpringBoard", "silent", 40);
+    QGSysDumpAll(rc, "SBRingerControl", 80);
     QGSysDumpClasses("Ringer");
 }
 
@@ -3657,8 +3764,27 @@ static void QGZoneDebugRefresh(void) {
             h, pct, (int)(win.windowScene != nil), win.windowLevel, (int)win.hidden);
 }
 
+// v0.3.45: cache the single SBRingerControl instance SpringBoard creates at
+// boot. It has no +sharedInstance on iOS 16+, and this hook only touches its
+// own initializer (no global IMP replacement, so no ScreenCore-style clash).
+%group QGRingerGroup
+%hook SBRingerControl
+- (id)initWithBannerManager:(id)arg1 soundController:(id)arg2 { // iOS 16+
+    id r = %orig;
+    QGSetRingerControl(r);
+    return r;
+}
+- (id)initWithHUDController:(id)arg1 soundController:(id)arg2 { // iOS 15-
+    id r = %orig;
+    QGSetRingerControl(r);
+    return r;
+}
+%end
+%end
+
 %ctor {
     %init;
+    if (objc_getClass("SBRingerControl")) %init(QGRingerGroup);
     [QGConfig shared]; // warm up + register darwin observer
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ QGZoneDebugRefresh(); });
     // v0.2.0: run the runtime scan twice — early probes are lost while the
