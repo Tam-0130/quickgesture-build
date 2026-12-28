@@ -292,6 +292,14 @@ static void QGConfigReloaded(CFNotificationCenterRef center, void *observer, CFS
         QGProbe("config ensureFresh: changed len=%lu, reparsing", (unsigned long)json.length);
     }
     [self parseConfigJson:json];
+    // v0.3.37: refresh the debug overlay whenever the config key flips, even
+    // if the darwin notification was dropped during respring network churn
+    static int lastZoneDebugOn = -1;
+    int on = [self.root[@"debugZone"] boolValue] ? 1 : 0;
+    if (on != lastZoneDebugOn) {
+        lastZoneDebugOn = on;
+        dispatch_async(dispatch_get_main_queue(), ^{ QGZoneDebugRefresh(); });
+    }
 }
 - (NSArray<QGAction *> *)actionsForKey:(NSString *)key {
     [self ensureFresh];
@@ -2609,6 +2617,7 @@ static QGZoneDebugWindow *g_zoneDebugWin = nil;
 
 static void QGZoneDebugRefresh(void) {
     BOOL on = [[QGConfig shared].root[@"debugZone"] boolValue];
+    QGProbe("zone debug refresh on=%d", (int)on);
     if (!on) {
         if (g_zoneDebugWin) { g_zoneDebugWin.hidden = YES; g_zoneDebugWin = nil; }
         QGProbe("zone debug off");
@@ -2683,7 +2692,8 @@ static void QGZoneDebugRefresh(void) {
     banner.font = [UIFont boldSystemFontOfSize:11];
     banner.textAlignment = NSTextAlignmentCenter;
     [canvas addSubview:banner];
-    QGProbe("zone debug shown h=%.0f pct=%.0f", h, pct);
+    QGProbe("zone debug shown h=%.0f pct=%.0f scene=%d lvl=%.0f hidden=%d",
+            h, pct, (int)(win.windowScene != nil), win.windowLevel, (int)win.hidden);
 }
 
 %ctor {

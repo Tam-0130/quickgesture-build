@@ -65,19 +65,20 @@
     [s addObject:[self sliderSpec:@"角落触发高度（pt）" key:@"cornerZoneHeight" min:20 max:300 def:50 segmented:NO]];
     [s addObject:[self sliderSpec:@"角落触发宽度（每侧 %）" key:@"cornerZoneSide" min:5 max:50 def:25 segmented:NO]];
 
-    // v0.3.35: visual debug overlay for the configured corner zones
+    // v0.3.37: toggle by ROW SELECTION instead of a UISwitch inside a custom
+    // cell — PreferenceLoader poisons custom-cell hit-testing on this device,
+    // leaving the v0.3.35/36 switch visible but untappable. UITableView row
+    // selection always reaches didSelectRowAtIndexPath:.
     PSSpecifier *dbg = [PSSpecifier preferenceSpecifierNamed:@"显示角落区域（调试）"
                                                       target:self
                                                          set:NULL
                                                          get:NULL
-                                                      detail:nil
-                                                        cell:PSSwitchCell
+                                                      detail:[QGCornerListController class]
+                                                        cell:PSLinkCell
                                                         edit:Nil];
-    [dbg setProperty:@"debugZone" forKey:@"key"];
-    [dbg setProperty:@NO forKey:@"default"];
-    [dbg setProperty:@"区域可视化" forKey:@"infoTitle"];
-    [dbg setProperty:@"开启后在屏幕上以红色半透明高亮显示左右角落触发区域，并以黄线标出各分段阈值百分比，方便调整区域大小。仅用于调试，不影响触摸。" forKey:@"infoMessage"];
-    [dbg setProperty:[QGSwitchInfoCell class] forKey:@"cellClass"];
+    [dbg setProperty:@"debugZoneToggle" forKey:@"gestureKey"];
+    [dbg setProperty:[self debugZoneSubtitle] forKey:@"subtitle"];
+    [dbg setProperty:@"点击切换：开启后在屏幕上以红色半透明高亮显示左右角落触发区域，并以黄线标出各分段阈值百分比。仅用于调试，不影响触摸。" forKey:@"footerText"];
     [s addObject:dbg];
 
     PSSpecifier *iconGGroup = [PSSpecifier groupSpecifierWithName:@"主屏图标手势"];
@@ -149,6 +150,11 @@
     [QGPrefsConfig.shared save];
 }
 
+- (NSString *)debugZoneSubtitle {
+    BOOL on = [QGPrefsConfig.shared.config[@"debugZone"] boolValue];
+    return on ? @"当前：开启（点击关闭）" : @"当前：关闭（点击开启）";
+}
+
 - (PSSpecifier *)linkSpec:(NSString *)title key:(NSString *)key {
     Class detail = [key hasPrefix:@"corner"] ? [QGCornerListController class] : [QGGestureListController class];
     PSSpecifier *spec = [PSSpecifier preferenceSpecifierNamed:title
@@ -173,6 +179,16 @@
     }
     QGPROBE("root didSelect %s", key.UTF8String);
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+
+    if ([key isEqualToString:@"debugZoneToggle"]) {
+        BOOL on = [QGPrefsConfig.shared.config[@"debugZone"] boolValue];
+        QGPrefsConfig.shared.config[@"debugZone"] = @(!on);
+        [QGPrefsConfig.shared save]; // darwin notify -> tweak refreshes overlay
+        [spec setProperty:[self debugZoneSubtitle] forKey:@"subtitle"];
+        QGPROBE("debugZone toggle -> %d", (int)!on);
+        [tableView reloadRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationNone];
+        return;
+    }
 
     PSListController *next = nil;
     if ([key hasPrefix:@"corner"]) {
