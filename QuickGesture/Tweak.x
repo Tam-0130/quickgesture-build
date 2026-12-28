@@ -344,50 +344,8 @@ static void QGDumpURLOpeners(void) {
     }
 }
 
-static void QGDumpHomeClasses(void) {
-    // v0.0.62: corner swipes sometimes trigger "go home" (app -> background).
-    // The grabber-tongue suppression only covers the SWITCHER path; the home
-    // path uses other classes/selectors we haven't identified yet. Dump the
-    // candidate method names once so we can pick the right veto point.
-    static double lastDump = -999.0;
-    double now = CACurrentMediaTime();
-    if (now - lastDump < 60.0) return;
-    lastDump = now;
-    for (NSString *cn in @[@"SBMainWorkspace", @"SBHomeScreenViewController",
-                           @"SBHomeGestureManager", @"SBFluidSwitcherGestureManager",
-                           @"SBGrabberTongue", @"SBMainSceneWindow",
-                           @"SBMainDisplaySystemGestureManager",
-                           @"SBSingleDisplaySystemGestureManager",
-                           @"SBMainScreenSystemGestureManager",
-                           @"SBSystemGestureManager"]) {
-        Class c = NSClassFromString(cn);
-        if (!c) { QGProbe("homeDump %s: class nil", cn.UTF8String); continue; }
-        QGProbe("homeDump %s: shouldBeginImpl=%d", cn.UTF8String,
-                (int)[c instancesRespondToSelector:@selector(gestureRecognizerShouldBegin:)]);
-        unsigned int count = 0;
-        Method *ms = class_copyMethodList(c, &count);
-        unsigned int shown = 0;
-        for (unsigned int i = 0; i < count && shown < 40; i++) {
-            const char *sel = sel_getName(method_getName(ms[i]));
-            if (strcasestr(sel, "ome") || strcasestr(sel, "eactivate") ||
-                strcasestr(sel, "esture") || strcasestr(sel, "ongue") ||
-                strcasestr(sel, "eveal") || strcasestr(sel, "epartment")) {
-                QGProbe("homeDump %s: %s", cn.UTF8String, sel);
-                shown++;
-            }
-        }
-        if (ms) free(ms);
-        QGProbe("homeDump %s: %u methods, %u shown", cn.UTF8String, count, shown);
-        // signature probe: exact arg types for the per-touch veto candidates,
-        // so the next hook round uses the correct ABI
-        for (NSString *selName in @[@"shouldSystemGestureReceiveTouchWithLocation:",
-                                    @"shouldSystemGestureReceiveTouchWithLocation:ignoringUCB:"]) {
-            SEL s = NSSelectorFromString(selName);
-            Method m = class_getInstanceMethod(c, s);
-            if (m) QGProbe("homeDump %s sig=%s", selName.UTF8String, method_getTypeEncoding(m));
-        }
-    }
-}
+// v0.3.32: removed QGDumpHomeClasses — legacy one-shot diagnostic that walked
+// 10 system gesture classes on the main thread during the first corner touch.
 
 @interface QGExecutor : NSObject
 + (void)executeAction:(QGAction *)action;
@@ -1761,18 +1719,19 @@ static void QGHaptic(void) {
 // NOT touch this timestamp — a shared window swallowed corner triggers right
 // after a dock swipe.
 static double QGLastCornerActionTime = -999.0;
-static double QGLastCornerTouchBeganTime = -999.0;
 static BOOL QGCornerTouchActive(void); // defined below (touch tracking)
+static BOOL QGCornerSwipeConfirmed(void); // v0.3.32: only veto once an up-swipe is real
 static BOOL QGCornerRecentlyActive(void) {
     return (CACurrentMediaTime() - QGLastCornerActionTime) < 0.12;
 }
-// veto window for system-gesture touch gating: covers tracked corner touches
-// AND the 0.5s after any corner-zone touch began (aborted/diagonal swipes
-// removed from tracking still must not hand the touch to the home gesture)
+// v0.3.32: system-gesture veto is scoped to a CONFIRMED corner up-swipe only.
+// Previously any touch that merely began in the corner zone opened a 0.5s
+// unconditional veto window and swallowed SBGrabberTongue / fluid switcher /
+// system gesture touches — which killed ScreenCore gestures and its debug
+// toggle when SC debug mode was armed. Short taps, diagonals and idle touches
+// in the corner zone are now completely transparent to the system/SC.
 static BOOL QGCornerVetoActive(void) {
-    return QGCornerTouchActive() ||
-           (CACurrentMediaTime() - QGLastCornerTouchBeganTime) < 0.5 ||
-           QGCornerRecentlyActive();
+    return QGCornerTouchActive() && QGCornerSwipeConfirmed();
 }
 
 static void QGDispatchActions(NSArray<QGAction *> *actions) {
@@ -1794,12 +1753,6 @@ static void QGDispatchActions(NSArray<QGAction *> *actions) {
         return;
     }
     QGLastCornerActionTime = CACurrentMediaTime(); // dedupe window only
-    // v0.3.0: the 0.5s post-touch-began veto used to cover the launch
-    // transition too — dock launches (no veto) show the native zoom animation
-    // while corner launches were black (veto suppressed the transition hooks).
-    // The swipe is DONE at fire time, so expire the touch-began window now and
-    // let the launch transition run clean like a dock launch.
-    QGLastCornerTouchBeganTime = -999.0;
     // v0.0.77: the panel is a SpringBoard-process window — while an app is
     // foreground, iOS routes touches to the app process, so the panel can't
     // be tapped there. Any gesture while the panel is open dismisses it.
@@ -1971,6 +1924,17 @@ static NSString *QGTouchKey(UITouch *t) {
 static BOOL QGCornerTouchActive(void) {
     return QGCornerTouches.count > 0;
 }
+// v0.3.32: a corner touch is only a QuickGesture swipe once it has moved >10pt
+// upward without being aborted as diagonal. Until then the system/SC gesture
+// chain must stay untouched.
+static BOOL QGCornerSwipeConfirmed(void) {
+    if (!QGCornerTouches) return NO;
+    for (NSString *tk in QGCornerTouches) {
+        NSDictionary *st = QGCornerTouches[tk];
+        if ([st[@"max"] doubleValue] > 10.0) return YES;
+    }
+    return NO;
+}
 
 // v0.0.63: the "swipe up from home bar -> app goes background" gesture runs
 // through SBFluidSwitcherGestureManager's homeGestureBottomEdgeRecognizer.
@@ -2015,9 +1979,6 @@ static void QGTrackCornerTouches(UIEvent *event) {
             if (key && bottom && [QGConfig shared].masterEnabled) { // v0.3.13 master switch
                 QGCornerTouches[tk] = @{@"key": key, @"x": @(p.x), @"y": @(p.y), @"max": @0.0};
                 QGProbe("corner began %s start=%.0f,%.0f win=%s", key.UTF8String, p.x, p.y, class_getName(w.class));
-                QGLastCornerTouchBeganTime = CACurrentMediaTime();
-                QGDumpHomeClasses();     // throttled: find the "go home" veto point
-                QGSetHomeEdgeRecognizerEnabled(NO, "corner began");
             }
         } else if (t.phase == UITouchPhaseMoved) {
             NSDictionary *st = QGCornerTouches[tk];
@@ -2035,6 +1996,9 @@ static void QGTrackCornerTouches(UIEvent *event) {
                 continue;
             }
             QGCornerTouches[tk] = @{@"key": st[@"key"], @"x": st[@"x"], @"y": st[@"y"], @"max": @(maxUp)};
+            // v0.3.32: only disable the home-edge recognizer once this is a
+            // real vertical up-swipe (>10pt), never on a mere touch-down
+            if (maxUp > 10.0) QGSetHomeEdgeRecognizerEnabled(NO, "corner up-swipe");
             if (((NSInteger)maxUp) % 60 < 3) QGProbe("corner move %s up=%.0f", [st[@"key"] UTF8String], maxUp);
         } else if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) {
             NSDictionary *st = QGCornerTouches[tk];
@@ -2548,29 +2512,12 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
 }
 %end
 
-// ScreenCore / Kayoko overlay windows cover the screen and their recognizers
-// steal corner touches mid-swipe (touch cancelled ~2pt in). Let corners through.
-static BOOL QGPointInCornerRegion(CGPoint p, CGSize size) {
-    CGFloat W = size.width, H = size.height;
-    if (W < 100) return NO;
-    BOOL bottom = p.y > H - 50;
-    BOOL side = p.x < W * 0.25 || p.x > W * 0.75;
-    return bottom && side;
-}
-
-%hook SCGestureOverlayWindow
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (QGPointInCornerRegion(point, self.bounds.size)) return nil;
-    return %orig;
-}
-%end
-
-%hook KayokoOverlayWindow
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (QGPointInCornerRegion(point, self.bounds.size)) return nil;
-    return %orig;
-}
-%end
+// v0.3.32: REMOVED the SCGestureOverlayWindow / KayokoOverlayWindow hitTest
+// hooks. Forcing hitTest to return nil in the bottom corners stole touches
+// from ScreenCore's overlay (its gesture chain and debug layer), which broke
+// all SC gestures after toggling SC debug mode. Our own corner tracking runs
+// in UIWindow sendEvent: before %orig and does not depend on hitTest, so it
+// keeps working without hijacking SC's window.
 
 // v0.1.4 diagnostic: dump SpringBoard's own launch options (icon taps) so we
 // can mimic them — FBS may throttle activations that lack UI-origin metadata
