@@ -269,6 +269,7 @@ static void QGNestedConfigSetValue(NSMutableDictionary *config, NSString *key, i
     UISwitch *_sw;
 }
 - (void)qgSwitchChanged;
+- (void)qgLayout;
 @end
 
 @implementation QGSwitchInfoCell
@@ -288,12 +289,39 @@ static void QGNestedConfigSetValue(NSMutableDictionary *config, NSString *key, i
         _sw = [UISwitch new];
         NSString *key = [spec propertyForKey:@"key"];
         NSNumber *v = QGNestedConfigValue(QGPrefsConfig.shared.config, key);
-        _sw.on = [v isKindOfClass:[NSNumber class]] ? v.boolValue : YES; // default ON
+        id def = [spec propertyForKey:@"default"]; // v0.3.36: per-row default
+        BOOL defOn = [def isKindOfClass:[NSNumber class]] ? [def boolValue] : YES;
+        _sw.on = [v isKindOfClass:[NSNumber class]] ? v.boolValue : defOn;
         [_sw addTarget:self action:@selector(qgSwitchChanged) forControlEvents:UIControlEventValueChanged];
         [self.contentView addSubview:_sw];
         self.accessibilityHint = @"点按左侧文字查看说明";
+        // v0.3.36: PreferenceLoader may never call layoutSubviews for custom
+        // cells and re-poisons userInteractionEnabled afterwards. Lay out NOW
+        // (same fix that made the slider cells usable in v0.3.22).
+        [self qgLayout];
+        QGPROBE("switch init key=%s on=%d sw=(%.0f,%.0f %.0fx%.0f) ui=%d",
+                key.UTF8String ?: "?", (int)_sw.on, _sw.frame.origin.x, _sw.frame.origin.y,
+                _sw.frame.size.width, _sw.frame.size.height, (int)self.userInteractionEnabled);
     }
     return self;
+}
+
+- (void)qgLayout {
+    self.userInteractionEnabled = YES;
+    self.contentView.userInteractionEnabled = YES;
+    _sw.userInteractionEnabled = YES;
+    [self qgHideForeign];
+    CGRect b = self.contentView.bounds;
+    CGSize ss = _sw.frame.size;
+    _sw.frame = CGRectMake(b.size.width - 16 - ss.width, (b.size.height - ss.height) / 2, ss.width, ss.height);
+    _title.frame = CGRectMake(16, (b.size.height - 20) / 2, b.size.width - 32 - ss.width - 8, 20);
+    [self.contentView bringSubviewToFront:_sw];
+}
+
+- (void)didMoveToSuperview {
+    [super didMoveToSuperview];
+    // PL can re-apply its interaction flags after the cell is added
+    dispatch_async(dispatch_get_main_queue(), ^{ [self qgLayout]; });
 }
 
 - (void)qgHideForeign {
@@ -310,28 +338,25 @@ static void QGNestedConfigSetValue(NSMutableDictionary *config, NSString *key, i
 // same PL-poisoning bypass as the slider cell
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (![self pointInside:point withEvent:event]) return nil;
+    if (_sw.userInteractionEnabled == NO) _sw.userInteractionEnabled = YES;
     CGPoint sp = [_sw convertPoint:point fromView:self];
-    if (!_sw.hidden && _sw.userInteractionEnabled && [_sw pointInside:sp withEvent:event]) return _sw;
+    if (!_sw.hidden && [_sw pointInside:sp withEvent:event]) return _sw;
     return self;
 }
 
 - (void)prepareForReuse {
     [super prepareForReuse];
-    dispatch_async(dispatch_get_main_queue(), ^{ [self qgHideForeign]; });
+    dispatch_async(dispatch_get_main_queue(), ^{ [self qgLayout]; });
 }
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.userInteractionEnabled = YES;
-    self.contentView.userInteractionEnabled = YES;
-    [self qgHideForeign];
-    CGRect b = self.contentView.bounds;
-    _sw.center = CGPointMake(b.size.width - 16 - _sw.frame.size.width / 2, b.size.height / 2);
-    _title.frame = CGRectMake(16, (b.size.height - 20) / 2, b.size.width - 32 - _sw.frame.size.width - 8, 20);
+    [self qgLayout];
 }
 
 - (void)qgSwitchChanged {
     NSString *key = [_spec propertyForKey:@"key"];
+    QGPROBE("switch changed key=%s on=%d", key.UTF8String ?: "?", (int)_sw.on);
     if (key.length) {
         QGNestedConfigSetValue(QGPrefsConfig.shared.config, key, @(_sw.on));
         [QGPrefsConfig.shared save];
@@ -344,6 +369,14 @@ static void QGNestedConfigSetValue(NSMutableDictionary *config, NSString *key, i
     NSString *msg = [_spec propertyForKey:@"infoMessage"];
     UITouch *t = touches.anyObject;
     CGPoint p = [t locationInView:self];
+    // v0.3.36 fallback: if PL poisons hit-testing so the touch lands on the
+    // cell instead of the UISwitch, toggle it ourselves on the right-hand side.
+    if (t && p.x >= self.bounds.size.width * 0.55) {
+        [_sw setOn:!_sw.on animated:YES];
+        QGPROBE("switch fallback toggle key=%s", ((NSString *)[_spec propertyForKey:@"key"] ?: @"?").UTF8String);
+        [self qgSwitchChanged];
+        return;
+    }
     if (msg.length && t && p.x < self.bounds.size.width * 0.55) {
         UIViewController *vc = QGCellViewController(self);
         if (vc) {

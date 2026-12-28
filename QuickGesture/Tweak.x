@@ -1777,8 +1777,13 @@ static void QGHaptic(void) {
 // after a dock swipe.
 static double QGLastCornerActionTime = -999.0;
 static BOOL QGCornerTouchActive(void); // defined below (touch tracking)
+// v0.3.36: the system switcher reveal lands 3-15ms AFTER our corner fire
+// (probes: "win setHidden SBMainSwitcherWindow h=0 active=0 recent=0" then
+// h=1 ~10ms later — the visible home-screen bounce). Cover that trailing
+// animation with a short recent window, without touching the launch hooks
+// that caused the ScreenCore conflict.
 static BOOL QGCornerRecentlyActive(void) {
-    return (CACurrentMediaTime() - QGLastCornerActionTime) < 0.12;
+    return (CACurrentMediaTime() - QGLastCornerActionTime) < 0.35;
 }
 // v0.3.34: veto from the moment a corner touch is tracked, and release as soon
 // as it ends or aborts. Delaying veto until >10pt (v0.3.32/33) let the system
@@ -1994,7 +1999,15 @@ static void QGSetHomeEdgeRecognizerEnabled(BOOL enabled, const char *why) {
     QGProbe("edge rec %s -> enabled=%d %s", why, (int)enabled, class_getName([r class]));
 }
 static void QGReenableHomeEdgeRecognizer(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // v0.3.36: one physical swipe is tracked twice (both SpringBoard windows
+    // see it). The first touch's cancellation used to re-enable the home-edge
+    // recognizer 0.15s later, while the second touch was still swiping —
+    // letting the system home gesture begin mid-swipe (desktop bounce).
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (QGCornerTouches.count > 0 || QGCornerRecentlyActive()) {
+            QGReenableHomeEdgeRecognizer();
+            return;
+        }
         QGSetHomeEdgeRecognizerEnabled(YES, "corner done");
     });
 }
@@ -2045,6 +2058,9 @@ static void QGTrackCornerTouches(UIEvent *event) {
         } else if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) {
             NSDictionary *st = QGCornerTouches[tk];
             [QGCornerTouches removeObjectForKey:tk];
+            // v0.3.36: mark the end of a tracked corner swipe so the trailing
+            // system switcher reveal (3-15ms later) stays suppressed.
+            if (st) QGLastCornerActionTime = CACurrentMediaTime();
             QGReenableHomeEdgeRecognizer();
             if (!st) continue;
             NSString *k = st[@"key"];
@@ -2378,11 +2394,12 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
 %end
 
 // the switcher opens by revealing SBMainSwitcherWindow — block the reveal while
-// a corner touch is in progress (reveal happens mid-swipe, before our fire) or
-// within 500ms of a corner action
+// a corner touch is in progress (reveal happens mid-swipe, before our fire) AND
+// during the short trailing window after the swipe ends (v0.3.36: probes showed
+// a 3-15ms reveal/dismiss flash right after corner fire = desktop bounce)
 %hook SBMainSwitcherWindow
 - (void)setHidden:(BOOL)hidden {
-    if (!hidden && QGCornerVetoActive()) {
+    if (!hidden && (QGCornerVetoActive() || QGCornerRecentlyActive())) {
         QGProbe("suppress switcher window reveal cur_hidden=%d active=%d recent=%d", (int)self.hidden, (int)QGCornerTouchActive(), (int)QGCornerRecentlyActive());
         return;
     }
@@ -2396,21 +2413,21 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
 // but allowing end throws NSInternalInconsistencyException (safe mode)
 %hook SBFluidSwitcherViewController
 - (void)handleFluidSwitcherGestureManager:(id)manager didBeginGesture:(id)gesture {
-    if (QGCornerVetoActive()) {
+    if (QGCornerVetoActive() || QGCornerRecentlyActive()) {
         QGProbe("suppress fluid switcher gesture begin");
         return;
     }
     %orig;
 }
 - (void)handleFluidSwitcherGestureManager:(id)manager didUpdateGesture:(id)gesture {
-    if (QGCornerVetoActive()) {
+    if (QGCornerVetoActive() || QGCornerRecentlyActive()) {
         QGProbe("suppress fluid switcher gesture update");
         return;
     }
     %orig;
 }
 - (void)handleFluidSwitcherGestureManager:(id)manager didEndGesture:(id)gesture {
-    if (QGCornerVetoActive()) {
+    if (QGCornerVetoActive() || QGCornerRecentlyActive()) {
         QGProbe("suppress fluid switcher gesture end");
         return;
     }
@@ -2422,14 +2439,16 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
 // SBFluidSwitcherGestureManager; suppressing here avoids inconsistent state
 %hook SBGrabberTongue
 - (void)_handlePullGesture:(id)gesture {
-    if (QGCornerVetoActive()) {
+    // v0.3.36: pull events keep arriving every 16ms after our touch ends;
+    // let the recent window swallow those too so they can't trigger the reveal
+    if (QGCornerVetoActive() || QGCornerRecentlyActive()) {
         QGProbe("suppress grabber tongue pull");
         return;
     }
     %orig;
 }
 - (void)_pullGestureEnded:(id)gesture {
-    if (QGCornerVetoActive()) {
+    if (QGCornerVetoActive() || QGCornerRecentlyActive()) {
         QGProbe("suppress grabber tongue end");
         return;
     }
@@ -2454,7 +2473,7 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
     return r;
 }
 - (void)grabberTongueEndedPulling:(id)tongue withDistance:(double)distance andVelocity:(double)velocity andGesture:(id)gesture {
-    if (QGCornerVetoActive()) {
+    if (QGCornerVetoActive() || QGCornerRecentlyActive()) {
         QGProbe("suppress tongue ended pulling d=%.0f v=%.0f", distance, velocity);
         return;
     }
@@ -2466,7 +2485,7 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
 // to the home screen BEFORE the gesture starts. Standard UIKit signature,
 // %orig guaranteed (shouldBeginImpl=1 in the dump).
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr {
-    if (QGCornerVetoActive() && [gr isKindOfClass:[UIPanGestureRecognizer class]]) {
+    if ((QGCornerVetoActive() || QGCornerRecentlyActive()) && [gr isKindOfClass:[UIPanGestureRecognizer class]]) {
         const char *cn = class_getName([gr class]);
         if (strcasestr(cn, "ome") || strcasestr(cn, "dge") || strcasestr(cn, "an")) {
             QGProbe("veto shouldBegin %s", cn);
@@ -2592,6 +2611,7 @@ static void QGZoneDebugRefresh(void) {
     BOOL on = [[QGConfig shared].root[@"debugZone"] boolValue];
     if (!on) {
         if (g_zoneDebugWin) { g_zoneDebugWin.hidden = YES; g_zoneDebugWin = nil; }
+        QGProbe("zone debug off");
         return;
     }
     UIApplication *app = [UIApplication sharedApplication];
@@ -2600,8 +2620,17 @@ static void QGZoneDebugRefresh(void) {
     if (scr.width < 100) return;
     QGZoneDebugWindow *win = g_zoneDebugWin;
     if (!win) {
-        win = [[QGZoneDebugWindow alloc] initWithFrame:CGRectMake(0, 0, scr.width, scr.height)];
-        win.windowLevel = 15;
+        // v0.3.36: iOS 17 renders a UIWindow ONLY when it is attached to a
+        // UIWindowScene (same as QGPanelManager's overlayWindow). initWithFrame:
+        // left windowScene nil, so the v0.3.35 overlay never appeared.
+        UIWindowScene *scene = nil;
+        for (UIScene *sc in [app connectedScenes]) {
+            if ([sc isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene *)sc; break; }
+        }
+        if (scene) win = [[QGZoneDebugWindow alloc] initWithWindowScene:scene];
+        else win = [[QGZoneDebugWindow alloc] initWithFrame:CGRectMake(0, 0, scr.width, scr.height)];
+        QGProbe("zone debug window created scene=%d", (int)(win.windowScene != nil));
+        win.windowLevel = UIWindowLevelStatusBar + 1000;
         win.userInteractionEnabled = NO;
         win.backgroundColor = [UIColor clearColor];
         g_zoneDebugWin = win;
