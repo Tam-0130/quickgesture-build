@@ -7,7 +7,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -24,7 +24,7 @@ jobs:
       - name: Install ldid
         run: |
           mkdir -p "$HOME/bin"
-          curl -fsSL -o "$HOME/bin/ldid" https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_arm64
+          curl -fsSL -o "$HOME/bin/ldid" https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_macosx_x86_64
           chmod +x "$HOME/bin/ldid"
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
