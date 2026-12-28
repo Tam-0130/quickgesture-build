@@ -1104,9 +1104,11 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
         [self qg_sysVPNApply:target connect:(active == nil)];
     };
     SEL loadAll = sel_registerName("loadAllFromPreferencesWithCompletionHandler:");
-    if (tunnelCls && [tunnelCls respondsToSelector:loadAll]) {
+    Class loadCls = (tunnelCls && [tunnelCls respondsToSelector:loadAll]) ? tunnelCls
+                  : ((vpnCls && [vpnCls respondsToSelector:loadAll]) ? vpnCls : Nil);
+    if (loadCls) {
         @try {
-            ((void (*)(id, SEL, id))objc_msgSend)(tunnelCls, loadAll, pick);
+            ((void (*)(id, SEL, id))objc_msgSend)((id)loadCls, loadAll, pick);
         } @catch (NSException *e) {
             QGProbe("sys vpn loadAll threw %s", e.name.UTF8String ?: "?");
             pick(nil, nil);
