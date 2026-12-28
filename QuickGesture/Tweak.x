@@ -81,7 +81,20 @@
 
 static const char *QGTag = "qg_gestures_attached";
 
-#define QGLog(fmt, ...) NSLog(@"[QuickGesture] " fmt, ##__VA_ARGS__)
+// v0.3.39: probes are compiled in (QG_DEBUG=1 in CI) but SILENT by default.
+// A single atomic flag, flipped from config.json's "debugProbe", gates every
+// QGProbe/QGLog call — no runtime cost and no UDP/NSLog noise in normal use,
+// while the full 150+ probe instrumentation stays available on demand.
+#ifdef QG_DEBUG
+static int g_qgProbeOn = 0;
+static inline BOOL QGProbeEnabled(void) { return __atomic_load_n(&g_qgProbeOn, __ATOMIC_RELAXED) != 0; }
+static inline void QGProbeSetEnabled(BOOL on) { __atomic_store_n(&g_qgProbeOn, on ? 1 : 0, __ATOMIC_RELAXED); }
+#else
+#define QGProbeEnabled() 0
+#define QGProbeSetEnabled(on) do {} while (0)
+#endif
+
+#define QGLog(fmt, ...) do { if (QGProbeEnabled()) NSLog(@"[QuickGesture] " fmt, ##__VA_ARGS__); } while (0)
 
 #ifdef QG_DEBUG
 #include <arpa/inet.h>
@@ -106,9 +119,11 @@ static inline void QGUdpLog(const char *msg) {
     close(fd);
 }
 #define QGProbe(fmt, ...) do { \
-    char _qg_buf[512]; \
-    snprintf(_qg_buf, sizeof(_qg_buf), "qg-%s(%d): " fmt "\n", getprogname() ?: "proc", getpid(), ##__VA_ARGS__); \
-    QGUdpLog(_qg_buf); \
+    if (QGProbeEnabled()) { \
+        char _qg_buf[512]; \
+        snprintf(_qg_buf, sizeof(_qg_buf), "qg-%s(%d): " fmt "\n", getprogname() ?: "proc", getpid(), ##__VA_ARGS__); \
+        QGUdpLog(_qg_buf); \
+    } \
 } while (0)
 #else
 #define QGProbe(fmt, ...) do {} while (0)
@@ -172,6 +187,35 @@ static inline void QGUdpLog(const char *msg) {
 
 static NSString * const kPrefsBundleID = @"com.quickgesture.tweak";
 static NSString * const kDarwinName = @"com.quickgesture.tweak/prefschanged";
+
+// v0.3.39: signature of every "app" action in the config (both plain action
+// arrays and corner segments). Only a CHANGE here warrants another icon prewarm;
+// the old reload() scheduled a 5s prewarm on every single save/slider drag.
+static NSString *QGConfigAppSignature(NSDictionary *root) {
+    NSMutableSet *bids = [NSMutableSet set];
+    void (^collect)(id) = ^(id arr) {
+        if (![arr isKindOfClass:[NSArray class]]) return;
+        for (id a in (NSArray *)arr) {
+            if (![a isKindOfClass:[NSDictionary class]]) continue;
+            if (![a[@"type"] isEqualToString:@"app"]) continue;
+            NSString *bid = a[@"value"];
+            if ([bid isKindOfClass:[NSString class]] && bid.length) [bids addObject:bid];
+        }
+    };
+    for (NSString *k in root) {
+        id d = root[k];
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        collect(d[@"actions"]);
+        id segs = d[@"segments"];
+        if ([segs isKindOfClass:[NSArray class]]) {
+            for (id s in (NSArray *)segs) {
+                if ([s isKindOfClass:[NSDictionary class]]) collect(s[@"actions"]);
+            }
+        }
+    }
+    NSArray *sorted = [[bids allObjects] sortedArrayUsingSelector:@selector(compare:)];
+    return [sorted componentsJoinedByString:@"|"] ?: @"";
+}
 
 @implementation QGConfig {
     NSString *_lastRawJson;
@@ -239,17 +283,33 @@ static void QGConfigReloaded(CFNotificationCenterRef center, void *observer, CFS
     // panel opens with all icons already in place (no visible pop-in)
     // v0.1.6: delay 5s — off-main UIImage reads during early boot crashed
     // SpringBoard (+[UIScreen mainScreen] threw inside imageWithContentsOfFile)
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-        QGPrewarmIcons(self.root);
-    });
+    // v0.3.39: only when the set of configured app actions actually changed.
+    // Every save (including a slider drag) used to schedule another 5s prewarm.
+    static NSString *lastSig = nil;
+    static double lastPrewarmAt = -999.0;
+    NSString *sig = QGConfigAppSignature(self.root);
+    double now = CACurrentMediaTime();
+    if (![sig isEqualToString:lastSig ?: @""] || now - lastPrewarmAt > 60.0) {
+        lastSig = [sig copy];
+        lastPrewarmAt = now;
+        NSDictionary *snapshot = self.root;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            QGPrewarmIcons(snapshot);
+        });
+    }
 }
 - (void)parseConfigJson:(NSString *)json {
     _lastRawJson = json ?: @"";
+    NSDictionary *dict = nil;
     if (json.length) {
         NSData *data = [(NSString *)json dataUsingEncoding:NSUTF8StringEncoding];
         id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if ([obj isKindOfClass:[NSDictionary class]]) self.root = obj;
+        if ([obj isKindOfClass:[NSDictionary class]]) dict = obj;
     }
+    // v0.3.39: keep the runtime probe switch in sync with the freshly parsed
+    // config (reload runs on the darwin notification, so a toggle is instant).
+    QGProbeSetEnabled([dict[@"debugProbe"] boolValue]);
+    if (dict) self.root = dict;
     if (!self.root) self.root = @{};
 }
 // v0.3.0: probes showed "plist changed, reparsing" firing on EVERY dispatch —
@@ -285,20 +345,28 @@ static void QGConfigReloaded(CFNotificationCenterRef center, void *observer, CFS
     return nil;
 }
 - (void)ensureFresh {
+    // v0.3.39: accessed from every config getter (masterEnabled,
+    // gestureEnabledForKey:, actionsForKey:, segmentsForCorner:) — up to 5 calls
+    // per touch. Each one used to read config.json, parse it, RESERIALIZE it,
+    // then parse again in parseConfigJson. Throttle to 4Hz; `reload` on the
+    // darwin notification remains the immediate, authoritative refresh path.
+    static double lastCheck = -999.0;
+    double now = CACurrentMediaTime();
+    if (now - lastCheck < 0.25) return;
+    lastCheck = now;
+
     NSString *json = [self readConfigFromFile];
     if (!json.length) {
         static double lastNilProbe = -999.0;
-        double n = CACurrentMediaTime();
-        if (n - lastNilProbe > 5.0) {
-            lastNilProbe = n;
+        if (now - lastNilProbe > 5.0) {
+            lastNilProbe = now;
             QGProbe("config ensureFresh: no plist/config read, keep current root");
         }
         return;
     }
     BOOL changed = ![json isEqualToString:_lastRawJson ?: @""];
-    if (changed) {
-        QGProbe("config ensureFresh: changed len=%lu, reparsing", (unsigned long)json.length);
-    }
+    if (!changed) return; // v0.3.39: no reparse when the bytes are identical
+    QGProbe("config ensureFresh: changed len=%lu, reparsing", (unsigned long)json.length);
     [self parseConfigJson:json];
     // v0.3.38: whenever the config actually changed AND the overlay should be
     // on, redraw it. This keeps the red zones / yellow threshold lines in sync
@@ -306,7 +374,7 @@ static void QGConfigReloaded(CFNotificationCenterRef center, void *observer, CFS
     // the overlay after a notification that raced ahead of config.json.
     static int lastZoneDebugOn = -1;
     int on = [self.root[@"debugZone"] boolValue] ? 1 : 0;
-    if (on != lastZoneDebugOn || (changed && on)) {
+    if (on != lastZoneDebugOn || on) {
         lastZoneDebugOn = on;
         dispatch_async(dispatch_get_main_queue(), ^{ QGZoneDebugRefresh(); });
     }
@@ -1763,6 +1831,25 @@ static NSString *QGCornerKeyInRect(CGPoint p, CGSize size) {
     return nil;
 }
 
+// v0.3.39: corner gestures store their actions INSIDE segments[]; the old
+// actionsForKey: check always returned 0 here, so the persistent zone veto
+// never fired and the system home/switcher gesture kept stealing corner swipes.
+// Read root directly (no extra ensureFresh calls in this hot touch path).
+static BOOL QGCornerHasActions(NSString *key) {
+    id v = [QGConfig shared].root[key];
+    if (![v isKindOfClass:[NSDictionary class]]) return NO;
+    id en = v[@"enabled"];
+    if ([en isKindOfClass:[NSNumber class]] && ![(NSNumber *)en boolValue]) return NO;
+    id segs = v[@"segments"];
+    if (![segs isKindOfClass:[NSArray class]]) return NO;
+    for (id s in segs) {
+        if (![s isKindOfClass:[NSDictionary class]]) continue;
+        id arr = s[@"actions"];
+        if ([arr isKindOfClass:[NSArray class]] && [(NSArray *)arr count] > 0) return YES;
+    }
+    return NO;
+}
+
 // v0.3.35: block the system home/switcher gesture for ANY touch starting in a
 // configured corner zone, even if our own tracking later aborts it (arc swipe).
 static BOOL QGSystemGestureBlockedInZone(CGPoint location) {
@@ -1770,16 +1857,20 @@ static BOOL QGSystemGestureBlockedInZone(CGPoint location) {
     if (QGUIsLocked() || QGControlCenterVisible()) return NO;
     NSString *key = QGCornerKeyInRect(location, [UIScreen mainScreen].bounds.size);
     if (!key) return NO;
-    if (![[QGConfig shared] gestureEnabledForKey:key]) return NO;
-    return [[QGConfig shared] actionsForKey:key].count > 0;
+    return QGCornerHasActions(key);
 }
 
 // v0.3.35: human thumbs arc — left hand arcs left, right hand arcs right.
 // Give the natural direction a much wider horizontal tolerance.
+// v0.3.39: ONE shared limit for both the abort path and the fire path. The old
+// abort used allowed*1.25 while fire used allowed, leaving a 25% dead band
+// where the swipe was neither aborted nor fired (system gesture stayed vetoed
+// the whole way — felt like a dead swipe). Non-natural drift tightened slightly
+// so a clearly diagonal drag is handed back to the system instead.
 static CGFloat QGCornerAllowedDX(NSString *key, CGFloat startX, CGFloat curX, CGFloat maxUp) {
     BOOL natural = ([key isEqualToString:@"cornerLeft"] && curX < startX) ||
                    ([key isEqualToString:@"cornerRight"] && curX > startX);
-    return maxUp * (natural ? 1.6 : 1.0) + (natural ? 50.0 : 30.0);
+    return maxUp * (natural ? 1.6 : 0.85) + (natural ? 50.0 : 26.0);
 }
 
 #pragma mark - Dispatch
@@ -1789,10 +1880,11 @@ static void QGHaptic(void) {
     [gen impactOccurred];
 }
 
-// v0.0.60: dedupe is CORNER-ONLY (two tracking systems can both fire for one
-// swipe, 33-67ms apart in logs). Dock gestures have a single source and must
-// NOT touch this timestamp — a shared window swallowed corner triggers right
-// after a dock swipe.
+// v0.3.39: "recent corner activity" window, written ONLY when a tracked corner
+// touch ends (QGTrackCornerTouches). QGDispatchActions used to write it for
+// dock/icon/panel gestures too — a dock swipe then suppressed the switcher and
+// vetoed the system gesture manager for 0.35s, swallowing corner triggers
+// right afterwards and making the desktop feel stuck.
 static double QGLastCornerActionTime = -999.0;
 static BOOL QGCornerTouchActive(void); // defined below (touch tracking)
 // v0.3.36: the system switcher reveal lands 3-15ms AFTER our corner fire
@@ -1831,7 +1923,7 @@ static void QGDispatchActions(NSArray<QGAction *> *actions) {
         QGProbe("dispatch suppressed: control center visible");
         return;
     }
-    QGLastCornerActionTime = CACurrentMediaTime(); // dedupe window only
+    // v0.3.39: do NOT write QGLastCornerActionTime here (corner-only state).
     // v0.0.77: the panel is a SpringBoard-process window — while an app is
     // foreground, iOS routes touches to the app process, so the panel can't
     // be tapped there. Any gesture while the panel is open dismisses it.
@@ -1888,93 +1980,10 @@ static void QGDispatchCorner(NSString *key, CGFloat percent) {
     }
 }
 
-#pragma mark - Corner gesture recognizer
-
-@interface QGCornerGesture : UIGestureRecognizer <UIGestureRecognizerDelegate>
-@end
-
-@implementation QGCornerGesture {
-    CGPoint _start;
-    CGFloat _maxUp;
-    UITouch *_tracked;
-    NSString *_cornerKey; // cornerLeft / cornerRight
-}
-- (instancetype)initWithCornerKey:(NSString *)key {
-    self = [super initWithTarget:nil action:nil];
-    if (self) {
-        _cornerKey = key;
-        self.cancelsTouchesInView = NO;
-        self.delaysTouchesBegan = NO;
-        self.delaysTouchesEnded = NO;
-        self.delegate = self;
-    }
-    return self;
-}
-// the system home-bar gesture steals the touch otherwise — allow both to track
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
-    return YES;
-}
-- (BOOL)pointInRegion:(CGPoint)p bounds:(CGRect)f {
-    CGFloat w = f.size.width, h = f.size.height;
-    BOOL left = p.x < w * 0.25;
-    BOOL right = p.x > w * 0.75;
-    BOOL bottom = p.y > h * 0.72; // bottom strip, near the home bar corners
-    BOOL isLeftCorner = [_cornerKey isEqualToString:@"cornerLeft"];
-    return bottom && (isLeftCorner ? left : right);
-}
-- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    UITouch *t = touches.anyObject;
-    CGPoint p = [t locationInView:self.view];
-    if (![self pointInRegion:p bounds:self.view.bounds]) {
-        [self ignoreTouch:t forEvent:event];
-        return;
-    }
-    if (_tracked == nil) {
-        _tracked = t;
-        _start = p;
-        _maxUp = 0;
-        QGProbe("corner began %s start=%.0f,%.0f", _cornerKey.UTF8String, p.x, p.y);
-    }
-}
-- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (![touches containsObject:_tracked]) return;
-    CGPoint p = [_tracked locationInView:self.view];
-    CGFloat up = _start.y - p.y;
-    if (up > _maxUp) {
-        _maxUp = up;
-        if (((NSInteger)_maxUp) % 60 < 3) QGProbe("corner move %s up=%.0f", _cornerKey.UTF8String, _maxUp);
-    }
-}
-- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (![touches containsObject:_tracked]) return;
-    CGPoint end = [_tracked locationInView:self.view];
-    _tracked = nil;
-    CGFloat h = self.view.bounds.size.height;
-    CGFloat dx = fabs(end.x - _start.x);
-    if (_maxUp >= 40 && dx < _maxUp * 0.8) {
-        CGFloat percent = _maxUp / h * 100.0;
-        QGLog(@"corner %@ triggered, swipe=%.1f%% (%.0fpt)", _cornerKey, percent, _maxUp);
-        QGProbe("corner fire %s max=%.0f dx=%.0f percent=%.1f", _cornerKey.UTF8String, _maxUp, dx, percent);
-        self.state = UIGestureRecognizerStateEnded;
-        NSString *key = _cornerKey;
-        dispatch_async(dispatch_get_main_queue(), ^{ QGDispatchCorner(key, percent); });
-    } else {
-        QGProbe("corner fail %s max=%.0f dx=%.0f", _cornerKey.UTF8String, _maxUp, dx);
-        self.state = UIGestureRecognizerStateFailed;
-    }
-}
-- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if ([touches containsObject:_tracked]) {
-        _tracked = nil;
-        self.state = UIGestureRecognizerStateFailed;
-    }
-}
-- (void)reset {
-    [super reset];
-    _tracked = nil;
-    _maxUp = 0;
-}
-@end
+// v0.3.39: removed QGCornerGesture — an unused UIGestureRecognizer subclass
+// (never instantiated since corner tracking moved to UIWindow sendEvent:).
+// It carried a second, conflicting set of zone/arc thresholds (25% sides,
+// bottom 72%, dx < maxUp*0.8) that no longer matched the live sendEvent path.
 
 #pragma mark - Attachment helpers
 
@@ -2046,7 +2055,11 @@ static void QGTrackCornerTouches(UIEvent *event) {
             // arrive in their own window — never track corners there, and
             // never on the lock screen (user: 不要触发, not just defer)
             if (QGOverlayTouchWindow(w) || QGUIsLocked() || QGControlCenterVisible()) continue;
-            if (key && [QGConfig shared].masterEnabled) { // v0.3.13 master switch
+            // v0.3.39: track ONLY corners that actually have configured
+            // segment actions — same predicate as the persistent zone veto.
+            // Otherwise a plain tap in an unused corner would disarm the
+            // home-edge recognizer and suppress the switcher for 0.35s.
+            if (key && [QGConfig shared].masterEnabled && QGCornerHasActions(key)) {
                 QGCornerTouches[tk] = @{@"key": key, @"x": @(p.x), @"y": @(p.y), @"max": @0.0};
                 QGProbe("corner began %s start=%.0f,%.0f win=%s", key.UTF8String, p.x, p.y, class_getName(w.class));
                 // v0.3.34: disarm the home-edge recognizer immediately so the
@@ -2062,10 +2075,11 @@ static void QGTrackCornerTouches(UIEvent *event) {
             CGFloat maxUp = MAX([st[@"max"] doubleValue], up);
             CGFloat dx = p.x - startX;
             CGFloat allowed = QGCornerAllowedDX(k, startX, p.x, maxUp);
-            // v0.3.35: only abort on an unmistakable horizontal drag or a
-            // downward pull. Natural left/right arcs are tolerated so they are
-            // never handed back to the system home gesture mid-swipe.
-            if ((maxUp > 10 && fabs(dx) > allowed * 1.25) || up < -30) {
+            // v0.3.39: only abort on an unmistakable horizontal drag or a
+            // downward pull. Same `allowed` as the fire check — no dead band.
+            // Natural left/right arcs are tolerated so they are never handed
+            // back to the system home gesture mid-swipe.
+            if ((maxUp > 10 && fabs(dx) > allowed) || up < -30) {
                 QGProbe("corner abort %s max=%.0f dx=%.0f limit=%.0f", k.UTF8String, maxUp, dx, allowed);
                 [QGCornerTouches removeObjectForKey:tk];
                 QGReenableHomeEdgeRecognizer();
@@ -2220,6 +2234,31 @@ static void QGTrackCornerTouches(UIEvent *event) {
 @end
 static QGIconPanDelegate *qgIconPanDelegate;
 
+// v0.3.39: per-icon-view touch state — declared OUTSIDE the Logos %hook block.
+@interface QGIconTouchState : NSObject
+@property (nonatomic) CGPoint start;
+@property (nonatomic, assign) UITouch *touch;
+@property (nonatomic) BOOL armed;
+@property (nonatomic) BOOL configured;
+@property (nonatomic) double beganAt;
+@end
+@implementation QGIconTouchState
+@end
+static const char *kQGIconTouchStateKey = "qg_icon_touch_state";
+static QGIconTouchState *QGIconStateForView(UIView *v) {
+    QGIconTouchState *st = objc_getAssociatedObject(v, kQGIconTouchStateKey);
+    if (!st) {
+        st = [QGIconTouchState new];
+        objc_setAssociatedObject(v, kQGIconTouchStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return st;
+}
+static void QGIconStateClear(QGIconTouchState *st) {
+    st.armed = NO;
+    st.configured = NO;
+    st.touch = nil;
+}
+
 // v0.0.73: home-screen icon swipe-up gestures, per-app configured under the
 // config key "icon:<bundleIdentifier>" (edited in Prefs → 主屏图标手势).
 // v0.0.95: cancelsTouchesInView=YES — the vertical up-swipe on an icon is
@@ -2328,33 +2367,40 @@ static QGIconPanDelegate *qgIconPanDelegate;
 // the swipe to the touch's end ourselves. Our own pan path stays as the
 // primary route (it cancels touches on begin → touch tracking stops → no
 // double fire; when the touch path arms first, the pan is force-failed).
-static CGPoint qgIconTouchStart;
-static UITouch *qgIconTouch = nil;
-static BOOL qgIconSwipeArmed = NO;
-static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
+// v0.3.39: PER-ICON-VIEW touch state (QGIconTouchState declared above the
+// %hook). The old file-level globals were shared by every SBIconView, so a
+// second finger or a neighbour icon's touch overwrote the first icon's start
+// point / armed flag — wrong action fired, or a plain tap got swallowed.
 // NOTE: plain hooks (NOT %new) — SBIconView inherits UIView's touch methods,
 // hooking them keeps %orig alive so the normal tap-to-open chain is intact
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    qgIconSwipeArmed = NO;
-    qgIconTouch = touches.anyObject;
-    qgIconTouchStart = [qgIconTouch locationInView:self];
-    // v0.3.31: evaluate ONCE per touch — icons without configured actions are
-    // fully transparent (no force-failing of ScreenCore/system recognizers)
-    qgIconTouchConfigured = [self qg_iconConfigured];
+    QGIconTouchState *st = QGIconStateForView(self);
+    // stale guard: a lost ended/cancelled event must not wedge this icon forever
+    if (!st.touch || CACurrentMediaTime() - st.beganAt > 5.0) {
+        UITouch *t = touches.anyObject;
+        st.touch = t;
+        st.beganAt = CACurrentMediaTime();
+        st.start = [t locationInView:self];
+        st.armed = NO;
+        // v0.3.31: evaluate ONCE per touch — icons without configured actions
+        // are fully transparent (no force-failing of SC/system recognizers)
+        st.configured = [self qg_iconConfigured];
+    }
     %orig;
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     %orig;
-    UITouch *t = touches.anyObject;
-    if (t != qgIconTouch || !qgIconTouch || !qgIconTouchConfigured) return;
+    QGIconTouchState *st = QGIconStateForView(self);
+    UITouch *t = st.touch;
+    if (!t || ![touches containsObject:t] || !st.configured) return;
     CGPoint p = [t locationInView:self];
-    CGFloat dy = qgIconTouchStart.y - p.y;
-    CGFloat dx = fabs(p.x - qgIconTouchStart.x);
-    if (!qgIconSwipeArmed && dy > 10 && dx < dy * 1.2) {
-        qgIconSwipeArmed = YES;
+    CGFloat dy = st.start.y - p.y;
+    CGFloat dx = fabs(p.x - st.start.x);
+    if (!st.armed && dy > 10 && dx < dy * 1.2) {
+        st.armed = YES;
         QGProbe("icon touch armed dy=%.0f dx=%.0f", dy, dx);
     }
-    if (qgIconSwipeArmed) {
+    if (st.armed) {
         for (UIView *v = self; v; v = v.superview) {
             for (UIGestureRecognizer *g in v.gestureRecognizers) {
                 if (g.state == UIGestureRecognizerStatePossible) g.state = UIGestureRecognizerStateFailed;
@@ -2364,23 +2410,21 @@ static BOOL qgIconTouchConfigured = NO; // v0.3.31: per-touch config gate
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     %orig;
-    UITouch *t = touches.anyObject;
-    BOOL fire = qgIconSwipeArmed && qgIconTouchConfigured && t == qgIconTouch;
-    qgIconSwipeArmed = NO;
-    qgIconTouch = nil;
-    qgIconTouchConfigured = NO;
+    QGIconTouchState *st = QGIconStateForView(self);
+    UITouch *t = st.touch;
+    BOOL fire = st.armed && st.configured && t && [touches containsObject:t];
+    CGPoint start = st.start;
+    QGIconStateClear(st);
     if (!fire) return;
     CGPoint p = [t locationInView:self];
-    CGFloat dy = qgIconTouchStart.y - p.y;
-    CGFloat dx = fabs(p.x - qgIconTouchStart.x);
+    CGFloat dy = start.y - p.y;
+    CGFloat dx = fabs(p.x - start.x);
     if (dy > 10 && dx < dy * 1.2) [self qg_fireIconSwipe];
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     %orig;
     // our pan began (cancelsTouchesInView) or another recognizer won — stop tracking
-    qgIconSwipeArmed = NO;
-    qgIconTouch = nil;
-    qgIconTouchConfigured = NO;
+    QGIconStateClear(QGIconStateForView(self));
 }
 %end
 

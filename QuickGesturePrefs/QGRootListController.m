@@ -77,7 +77,7 @@
                                                         cell:PSLinkCell
                                                         edit:Nil];
     [dbg setProperty:@"debugZoneToggle" forKey:@"gestureKey"];
-    [dbg setProperty:[self debugZoneSubtitle] forKey:@"subtitle"];
+    [dbg setProperty:[self toggleSubtitleFor:@"debugZone"] forKey:@"subtitle"];
     [dbg setProperty:@"点击本行或右侧开关切换：开启后以红色半透明高亮显示左右角落触发区域，并以黄线标出各分段阈值百分比；调整区域滑杆时实时更新。仅用于调试，不影响触摸。" forKey:@"footerText"];
     [s addObject:dbg];
 
@@ -110,6 +110,24 @@
                                                          edit:Nil];
     [s addObject:autoH];
     [s addObject:[self sliderSpec:@"面板固定高度（pt）" key:@"panelHeight" min:120 max:600 def:240 segmented:NO]];
+
+    // v0.3.39: runtime UDP probe switch. Probes stay compiled into the tweak;
+    // nothing is sent (no socket, no NSLog) until this is turned on.
+    PSSpecifier *advGroup = [PSSpecifier groupSpecifierWithName:@"调试"];
+    [advGroup setProperty:@YES forKey:@"qgGroup"];
+    [advGroup setProperty:@"探针日志默认关闭。开启后插件会向 10.8.8.5:8899 发送 UDP 调试日志（需本机运行 UDP 接收端）；仅排障时开启。" forKey:@"footerText"];
+    [s addObject:advGroup];
+    PSSpecifier *probe = [PSSpecifier preferenceSpecifierNamed:@"UDP 探针日志（调试）"
+                                                        target:self
+                                                           set:NULL
+                                                           get:NULL
+                                                        detail:[QGCornerListController class]
+                                                          cell:PSLinkCell
+                                                          edit:Nil];
+    [probe setProperty:@"debugProbeToggle" forKey:@"gestureKey"];
+    [probe setProperty:[self toggleSubtitleFor:@"debugProbe"] forKey:@"subtitle"];
+    [s addObject:probe];
+
     QGPROBE("makeSpecifiers done, count=%lu", (unsigned long)s.count);
     return s;
 }
@@ -150,8 +168,15 @@
     [QGPrefsConfig.shared save];
 }
 
-- (NSString *)debugZoneSubtitle {
-    BOOL on = [QGPrefsConfig.shared.config[@"debugZone"] boolValue];
+// v0.3.39: both debug rows use row-selection toggles with a read-only UISwitch
+// for looks — custom-cell hit-testing is poisoned by PreferenceLoader here.
+- (NSString *)toggleKeyForGestureKey:(NSString *)gestureKey {
+    if ([gestureKey isEqualToString:@"debugZoneToggle"]) return @"debugZone";
+    if ([gestureKey isEqualToString:@"debugProbeToggle"]) return @"debugProbe";
+    return nil;
+}
+- (NSString *)toggleSubtitleFor:(NSString *)key {
+    BOOL on = [QGPrefsConfig.shared.config[key] boolValue];
     return on ? @"当前：开启（点击关闭）" : @"当前：关闭（点击开启）";
 }
 
@@ -178,7 +203,12 @@
 - (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath {
     @try { [super tableView:tableView willDisplayCell:cell forRowAtIndexPath:indexPath]; } @catch (NSException *e) {}
     PSSpecifier *spec = QGSpecifierAtIndexPath(self.specifiers, indexPath);
-    if (![[spec propertyForKey:@"gestureKey"] isEqualToString:@"debugZoneToggle"]) return;
+    NSString *key = [self toggleKeyForGestureKey:[spec propertyForKey:@"gestureKey"]];
+    if (!key) {
+        // cell reuse: never leave a read-only switch on a normal link row
+        if ([cell.accessoryView isKindOfClass:[UISwitch class]]) cell.accessoryView = nil;
+        return;
+    }
     cell.accessoryType = UITableViewCellAccessoryNone;
     UISwitch *sw = [cell.accessoryView isKindOfClass:[UISwitch class]] ? (UISwitch *)cell.accessoryView : nil;
     if (!sw) {
@@ -186,7 +216,7 @@
         sw.userInteractionEnabled = NO; // visual indicator only — row tap toggles
         cell.accessoryView = sw;
     }
-    sw.on = [QGPrefsConfig.shared.config[@"debugZone"] boolValue];
+    sw.on = [QGPrefsConfig.shared.config[key] boolValue];
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -199,12 +229,13 @@
     QGPROBE("root didSelect %s", key.UTF8String);
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
-    if ([key isEqualToString:@"debugZoneToggle"]) {
-        BOOL on = [QGPrefsConfig.shared.config[@"debugZone"] boolValue];
-        QGPrefsConfig.shared.config[@"debugZone"] = @(!on);
-        [QGPrefsConfig.shared save]; // darwin notify -> tweak refreshes overlay
-        [spec setProperty:[self debugZoneSubtitle] forKey:@"subtitle"];
-        QGPROBE("debugZone toggle -> %d", (int)!on);
+    NSString *toggleKey = [self toggleKeyForGestureKey:key];
+    if (toggleKey) {
+        BOOL on = [QGPrefsConfig.shared.config[toggleKey] boolValue];
+        QGPrefsConfig.shared.config[toggleKey] = @(!on);
+        [QGPrefsConfig.shared save]; // darwin notify -> tweak refreshes overlay / probe flag
+        [spec setProperty:[self toggleSubtitleFor:toggleKey] forKey:@"subtitle"];
+        QGPROBE("%s toggle -> %d", toggleKey.UTF8String, (int)!on);
         // immediate visual feedback even if reloadRows reuses the cell
         UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
         if ([cell.accessoryView isKindOfClass:[UISwitch class]]) ((UISwitch *)cell.accessoryView).on = !on;

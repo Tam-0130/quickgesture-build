@@ -3,7 +3,17 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// ===== UDP probe (debug builds only, zero cost in release) =====
+// ===== UDP probe (compiled in debug builds, runtime-gated) =====
+// v0.3.39: QG_DEBUG keeps every probe call compiled in; the "debugProbe"
+// config switch (one atomic int in QGPrefsConfig.m) decides whether they
+// actually send. Off by default -> zero UDP traffic in normal use.
+
+#ifdef QG_DEBUG
+extern BOOL QGPrefsProbeOn(void);
+extern void QGPrefsProbeSetOn(BOOL on);
+#else
+#define QGPrefsProbeSetOn(on) do {} while (0)
+#endif
 
 #ifdef QG_DEBUG
 #include <arpa/inet.h>
@@ -30,9 +40,11 @@ static inline void QGUdpSend(const char *msg) {
 }
 
 #define QGPROBE(fmt, ...) do { \
-    char _qg_buf[384]; \
-    snprintf(_qg_buf, sizeof(_qg_buf), "qg-prefs: " fmt "\n", ##__VA_ARGS__); \
-    QGUdpSend(_qg_buf); \
+    if (QGPrefsProbeOn()) { \
+        char _qg_buf[384]; \
+        snprintf(_qg_buf, sizeof(_qg_buf), "qg-prefs: " fmt "\n", ##__VA_ARGS__); \
+        QGUdpSend(_qg_buf); \
+    } \
 } while (0)
 #else
 #define QGPROBE(fmt, ...) do {} while (0)

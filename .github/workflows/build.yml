@@ -31,21 +31,24 @@ jobs:
           echo "$HOME/bin" >> "$GITHUB_PATH"
 
       - name: Build package
+        # QG_DEBUG=1 keeps all UDP probes compiled in; they are runtime-gated by
+        # the "debugProbe" switch in the settings page (off by default).
         run: |
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip QG_DEBUG=1
 
       - name: Repack deb (perms + postinst)
-        continue-on-error: true
+        # v0.3.39: no continue-on-error — a broken deb must fail the build.
         run: |
-          set -x
-          DEB=$(ls -t packages/*.deb | head -1)
+          set -euxo pipefail
+          DEB=$(ls -t "$GITHUB_WORKSPACE"/packages/*.deb 2>/dev/null | sed -n '1p')
+          test -n "$DEB" && test -f "$DEB"
           echo "REPACK: $DEB"
           W=/tmp/qgrepack
           rm -rf "$W"
           mkdir -p "$W/ctrl" "$W/data"
           cd "$W"
-          ar -x "$GITHUB_WORKSPACE/$DEB"
-          mv debian-binary "$W/"
+          ar -x "$DEB"
+          test -f debian-binary && test -f control.tar.gz && test -f data.tar.gz
           mv control.tar.gz "$W/ctrl.tgz"
           mv data.tar.gz "$W/data.tgz"
           cd "$W/ctrl" && tar -xzf "$W/ctrl.tgz" && chmod -R a+rX . && cp "$GITHUB_WORKSPACE/postinst" ./postinst && chmod 755 ./postinst && tar -czf "$W/ctrl.tgz" *
@@ -54,7 +57,9 @@ jobs:
           mv "$W/ctrl.tgz" "$W/control.tar.gz"
           mv "$W/data.tgz" "$W/data.tar.gz"
           ar -r fixed.deb debian-binary control.tar.gz data.tar.gz
-          cp fixed.deb "$GITHUB_WORKSPACE/$DEB"
+          # verify the maintainer script really landed before publishing
+          ar -p fixed.deb control.tar.gz | tar -tzf - | grep -E '(^|/)postinst$'
+          cp fixed.deb "$DEB"
           echo "REPACK_DONE"
 
       - name: Upload deb
@@ -65,11 +70,12 @@ jobs:
           if-no-files-found: error
 
       - name: Publish deb to release
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          DEB=$(ls -t packages/*.deb | head -1)
+          set -euxo pipefail
+          DEB=$(ls -t packages/*.deb 2>/dev/null | sed -n '1p')
+          test -n "$DEB" && test -f "$DEB"
           VERSION=$(grep '^Version:' control | awk '{print $2}')
           TAG="v$VERSION"
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -80,7 +86,9 @@ jobs:
 
       - name: Push deb to artifacts branch
         run: |
-          DEB=$(ls -t packages/*.deb | head -1)
+          set -euxo pipefail
+          DEB=$(ls -t packages/*.deb 2>/dev/null | sed -n '1p')
+          test -n "$DEB" && test -f "$DEB"
           cp "$DEB" /tmp/build.deb
           DEB_NAME=$(basename "$DEB")
           git config user.name "QuickGesture CI"

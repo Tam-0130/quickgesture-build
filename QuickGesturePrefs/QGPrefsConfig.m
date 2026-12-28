@@ -4,6 +4,13 @@ static NSString * const kPrefsBundleID = @"com.quickgesture.tweak";
 static NSString * const kDarwinName = @"com.quickgesture.tweak/prefschanged";
 static NSString * const kConfigKey = @"config";
 
+// v0.3.39: runtime probe switch shared by every QGPROBE call site in this bundle
+#ifdef QG_DEBUG
+static int g_qgPrefsProbeOn = 0;
+BOOL QGPrefsProbeOn(void) { return __atomic_load_n(&g_qgPrefsProbeOn, __ATOMIC_RELAXED) != 0; }
+void QGPrefsProbeSetOn(BOOL on) { __atomic_store_n(&g_qgPrefsProbeOn, on ? 1 : 0, __ATOMIC_RELAXED); }
+#endif
+
 @implementation QGPrefsConfig
 
 + (instancetype)shared {
@@ -32,6 +39,7 @@ static NSString * const kConfigKey = @"config";
         if ([obj isKindOfClass:[NSMutableDictionary class]]) cfg = obj;
     }
     self.config = cfg;
+    QGPrefsProbeSetOn([cfg[@"debugProbe"] boolValue]);
     QGPROBE("config load done, count=%lu", (unsigned long)self.config.count);
     // warm the icon cache for configured apps on every prefs visit
     [self cacheIconsForConfiguredApps];
@@ -41,6 +49,7 @@ static NSString * const kConfigKey = @"config";
     NSData *data = [NSJSONSerialization dataWithJSONObject:self.config options:0 error:nil];
     if (!data) return;
     NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    QGPrefsProbeSetOn([self.config[@"debugProbe"] boolValue]);
     CFPreferencesSetAppValue((__bridge CFStringRef)kConfigKey, (__bridge CFStringRef)json, (__bridge CFStringRef)kPrefsBundleID);
     CFPreferencesAppSynchronize((__bridge CFStringRef)kPrefsBundleID);
     // v0.3.3: CFPreferences reads go permanently nil inside SpringBoard on this
