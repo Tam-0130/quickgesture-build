@@ -1732,18 +1732,17 @@ static void QGHaptic(void) {
 // after a dock swipe.
 static double QGLastCornerActionTime = -999.0;
 static BOOL QGCornerTouchActive(void); // defined below (touch tracking)
-static BOOL QGCornerSwipeConfirmed(void); // v0.3.32: only veto once an up-swipe is real
 static BOOL QGCornerRecentlyActive(void) {
     return (CACurrentMediaTime() - QGLastCornerActionTime) < 0.12;
 }
-// v0.3.32: system-gesture veto is scoped to a CONFIRMED corner up-swipe only.
-// Previously any touch that merely began in the corner zone opened a 0.5s
-// unconditional veto window and swallowed SBGrabberTongue / fluid switcher /
-// system gesture touches — which killed ScreenCore gestures and its debug
-// toggle when SC debug mode was armed. Short taps, diagonals and idle touches
-// in the corner zone are now completely transparent to the system/SC.
+// v0.3.34: veto from the moment a corner touch is tracked, and release as soon
+// as it ends or aborts. Delaying veto until >10pt (v0.3.32/33) let the system
+// home/switcher gesture begin first, cancelling our touch (~30-50ms in) and
+// bringing up the app switcher / backgrounding before the second touch could
+// fire. SC conflict was proven to come from the launch probe hooks removed in
+// v0.3.33, NOT from this veto — so no time window tail is needed either.
 static BOOL QGCornerVetoActive(void) {
-    return QGCornerTouchActive() && QGCornerSwipeConfirmed();
+    return QGCornerTouchActive();
 }
 
 static void QGDispatchActions(NSArray<QGAction *> *actions) {
@@ -1936,17 +1935,6 @@ static NSString *QGTouchKey(UITouch *t) {
 static BOOL QGCornerTouchActive(void) {
     return QGCornerTouches.count > 0;
 }
-// v0.3.32: a corner touch is only a QuickGesture swipe once it has moved >10pt
-// upward without being aborted as diagonal. Until then the system/SC gesture
-// chain must stay untouched.
-static BOOL QGCornerSwipeConfirmed(void) {
-    if (!QGCornerTouches) return NO;
-    for (NSString *tk in QGCornerTouches) {
-        NSDictionary *st = QGCornerTouches[tk];
-        if ([st[@"max"] doubleValue] > 10.0) return YES;
-    }
-    return NO;
-}
 
 // v0.0.63: the "swipe up from home bar -> app goes background" gesture runs
 // through SBFluidSwitcherGestureManager's homeGestureBottomEdgeRecognizer.
@@ -1991,6 +1979,9 @@ static void QGTrackCornerTouches(UIEvent *event) {
             if (key && bottom && [QGConfig shared].masterEnabled) { // v0.3.13 master switch
                 QGCornerTouches[tk] = @{@"key": key, @"x": @(p.x), @"y": @(p.y), @"max": @0.0};
                 QGProbe("corner began %s start=%.0f,%.0f win=%s", key.UTF8String, p.x, p.y, class_getName(w.class));
+                // v0.3.34: disarm the home-edge recognizer immediately so the
+                // system home gesture cannot cancel our touch before we fire
+                QGSetHomeEdgeRecognizerEnabled(NO, "corner began");
             }
         } else if (t.phase == UITouchPhaseMoved) {
             NSDictionary *st = QGCornerTouches[tk];
@@ -2008,9 +1999,6 @@ static void QGTrackCornerTouches(UIEvent *event) {
                 continue;
             }
             QGCornerTouches[tk] = @{@"key": st[@"key"], @"x": st[@"x"], @"y": st[@"y"], @"max": @(maxUp)};
-            // v0.3.32: only disable the home-edge recognizer once this is a
-            // real vertical up-swipe (>10pt), never on a mere touch-down
-            if (maxUp > 10.0) QGSetHomeEdgeRecognizerEnabled(NO, "corner up-swipe");
             if (((NSInteger)maxUp) % 60 < 3) QGProbe("corner move %s up=%.0f", [st[@"key"] UTF8String], maxUp);
         } else if (t.phase == UITouchPhaseEnded || t.phase == UITouchPhaseCancelled) {
             NSDictionary *st = QGCornerTouches[tk];
