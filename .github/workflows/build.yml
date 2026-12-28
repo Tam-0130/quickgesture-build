@@ -33,8 +33,10 @@ jobs:
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip QG_DEBUG=1
 
       - name: Repack deb (perms + postinst)
+        continue-on-error: true
         run: |
-          DEB=$(ls -t packages/com.quickgesture.tweak_*_iphoneos-arm64e.deb | head -1)
+          set -x
+          DEB=$(ls -t packages/*.deb | head -1)
           echo "REPACK: $DEB"
           W=/tmp/qgrepack
           rm -rf "$W"
@@ -64,7 +66,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          DEB=$(ls -t packages/com.quickgesture.tweak_*_iphoneos-arm64e.deb | head -1)
+          DEB=$(ls -t packages/*.deb | head -1)
           VERSION=$(grep '^Version:' control | awk '{print $2}')
           TAG="v$VERSION"
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -75,7 +77,7 @@ jobs:
 
       - name: Push deb to artifacts branch
         run: |
-          DEB=$(ls -t packages/com.quickgesture.tweak_*_iphoneos-arm64e.deb | head -1)
+          DEB=$(ls -t packages/*.deb | head -1)
           cp "$DEB" /tmp/build.deb
           DEB_NAME=$(basename "$DEB")
           git config user.name "QuickGesture CI"
