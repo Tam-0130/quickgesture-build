@@ -623,29 +623,6 @@ static BOOL QGSysFire(id obj, NSArray<NSString *> *cands, long long arg1) {
     }
     return NO;
 }
-// Fire a two-argument selector (arg1: BOOL/integer, arg2: object OR integer),
-// choosing the cast from the declared type. Needed for e.g.
-// SBOrientationLockManager -setLockOverrideEnabled:forReason:.
-static BOOL QGSysFire2(id obj, NSString *name, long long arg1, id objArg2, long long intArg2) {
-    if (!obj || !name.length) return NO;
-    SEL s = NSSelectorFromString(name);
-    if (![obj respondsToSelector:s]) return NO;
-    NSMethodSignature *sig = [obj methodSignatureForSelector:s];
-    if (sig.numberOfArguments != 4) return NO;
-    const char *t3 = [sig getArgumentTypeAtIndex:3];
-    while (t3 && *t3 && strchr("rnNoORV", *t3)) t3++;
-    @try {
-        if (t3 && *t3 == '@')
-            ((void (*)(id, SEL, long long, id))objc_msgSend)(obj, s, arg1, objArg2);
-        else
-            ((void (*)(id, SEL, long long, long long))objc_msgSend)(obj, s, arg1, intArg2);
-        QGProbe("sys fired2 %s arg3=%s", name.UTF8String, t3 ?: "?");
-        return YES;
-    } @catch (NSException *e) {
-        QGProbe("sys %s threw %s", name.UTF8String, e.name.UTF8String ?: "?");
-    }
-    return NO;
-}
 // Start the CURRENT VPN configuration's tunnel. Never hard-codes an IMP: the
 // selector + argument count come from the runtime signature.
 static BOOL QGSysStartTunnel(id conn) {
@@ -698,6 +675,109 @@ static BOOL QGSysReplayKitToggle(id rec, BOOL start) {
         QGProbe("sys record replaykit threw %s", e.name.UTF8String ?: "?");
     }
     return NO;
+}
+
+// v0.3.43: signature-driven invoker. QGSysFire assumed every private API took
+// 0/1/2 integer arguments, so iOS 17 selectors such as
+// -lockUIFromSource:withOptions:completion: were silently skipped. NSInvocation
+// adapts arguments to the real encoding, letting one candidate list cover many
+// device-specific signatures. Returns nil if unavailable/threw, otherwise the
+// return value (NSNumber for scalars, object for id) or @YES for void.
+static id QGSysInvoke(id obj, NSString *name, NSArray *args) {
+    if (!obj || !name.length) return nil;
+    SEL s = NSSelectorFromString(name);
+    if (![obj respondsToSelector:s]) return nil;
+    NSMethodSignature *sig = nil;
+    @try { sig = [obj methodSignatureForSelector:s]; } @catch (__unused NSException *e) { return nil; }
+    if (!sig) return nil;
+    NSUInteger argc = sig.numberOfArguments;
+    if (argc < 2 || argc > 8) return nil;
+    NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+    if (!inv) return nil;
+    inv.selector = s;
+    for (NSUInteger i = 2; i < argc; i++) {
+        const char *t = [sig getArgumentTypeAtIndex:i];
+        while (t && *t && strchr("rnNoORV", *t)) t++;
+        if (!t || !*t) return nil;
+        id a = (i - 2 < args.count) ? args[i - 2] : nil;
+        if ([a isKindOfClass:[NSNull class]]) a = nil;
+        @try {
+            if (*t == '@' || *t == '#') {
+                // @? is a block: never let an NSNumber/nil-mismatched argument
+                // be passed as a handler (SpringBoard would call garbage).
+                Class blkCls = NSClassFromString(@"NSBlock");
+                if (*t == '@' && t[1] == '?' && a && blkCls && ![a isKindOfClass:blkCls]) a = nil;
+                id __unsafe_unretained v = a;
+                [inv setArgument:&v atIndex:i];
+            } else if (*t == '*' || *t == '^' || *t == ':') {
+                void *p = NULL;
+                [inv setArgument:&p atIndex:i];
+            } else if (*t == 'f') {
+                float v = [a respondsToSelector:@selector(floatValue)] ? [a floatValue] : 0.f;
+                [inv setArgument:&v atIndex:i];
+            } else if (*t == 'd') {
+                double v = [a respondsToSelector:@selector(doubleValue)] ? [a doubleValue] : 0.0;
+                [inv setArgument:&v atIndex:i];
+            } else {
+                long long ll = [a respondsToSelector:@selector(longLongValue)] ? [a longLongValue] : 0;
+                switch (*t) {
+                    case 'B': { BOOL v = (BOOL)ll; [inv setArgument:&v atIndex:i]; break; }
+                    case 'c': case 'C': { char v = (char)ll; [inv setArgument:&v atIndex:i]; break; }
+                    case 's': case 'S': { short v = (short)ll; [inv setArgument:&v atIndex:i]; break; }
+                    case 'i': case 'I': { int v = (int)ll; [inv setArgument:&v atIndex:i]; break; }
+                    case 'l': case 'L': { long v = (long)ll; [inv setArgument:&v atIndex:i]; break; }
+                    case 'q': case 'Q': default: { long long v = ll; [inv setArgument:&v atIndex:i]; break; }
+                }
+            }
+        } @catch (NSException *e) {
+            QGProbe("sys invoke arg %lu of %s threw", (unsigned long)i, name.UTF8String);
+            return nil;
+        }
+    }
+    @try {
+        [inv retainArguments];
+        [inv invokeWithTarget:obj];
+    } @catch (NSException *e) {
+        QGProbe("sys invoke %s threw %s", name.UTF8String, e.name.UTF8String ?: "?");
+        return nil;
+    }
+    const char *r = sig.methodReturnType;
+    while (r && *r && strchr("rnNoORV", *r)) r++;
+    if (!r || *r == 'v') return @YES;
+    if (*r == '@' || *r == '#') {
+        id __unsafe_unretained v = nil;
+        [inv getReturnValue:&v];
+        return v ?: @YES;
+    }
+    if (*r == 'f') { float f = 0; [inv getReturnValue:&f]; return @(f); }
+    if (*r == 'd') { double d = 0; [inv getReturnValue:&d]; return @(d); }
+    long long sv = 0;
+    [inv getReturnValue:&sv];
+    return @(sv);
+}
+// Fire the first selector that actually exists; report which one for the log.
+static NSString *QGSysTry(id obj, NSArray<NSString *> *names, NSArray *args, const char *label) {
+    for (NSString *n in names) {
+        id r = QGSysInvoke(obj, n, args);
+        if (!r) continue;
+        QGProbe("sys %s fired %s ret=%s", label, n.UTF8String,
+                [[r description] UTF8String] ?: "?");
+        return n;
+    }
+    return nil;
+}
+// Full method list for a class, used only when every candidate failed so the
+// next UDP log contains the exact iOS 17 selector names.
+static void QGSysDumpAll(id obj, const char *label, int limit) {
+    if (!obj || !QGProbeEnabled()) return;
+    unsigned int n = 0;
+    Method *ms = class_copyMethodList(object_getClass(obj), &n);
+    for (unsigned int i = 0; i < n && (int)i < limit; i++) {
+        const char *nm = sel_getName(method_getName(ms[i]));
+        if (nm) QGProbe("sys %s ALL method: %s enc=%s", label, nm,
+                       method_getTypeEncoding(ms[i]) ?: "?");
+    }
+    free(ms);
 }
 
 // prewarm the in-memory icon cache for every configured app (called from
@@ -1123,53 +1203,80 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     id m = QGSysInstance("SBOrientationLockManager");
     QGSysDump(m, "SBOrientationLockManager");
     if (!m) { QGProbe("sys orientation: manager missing, scanning classes"); QGSysDumpClasses("OrientationLock"); return; }
-    NSArray *getters = @[@"lockOverrideEnabled", @"isLocked", @"orientationLockEnabled", @"isOrientationLocked", @"lockOverride"];
+    // v0.3.43: the UDP dump proved -lockOverrideEnabled is only an *override*
+    // reason flag; flipping it made the getter change but NOT the real lock.
+    // The control-center switch drives -isUserLocked / -lock / -unlock on iOS 17.
+    NSArray *getters = @[@"isUserLocked", @"isEffectivelyLocked", @"lockOverrideEnabled"];
     BOOL on = NO, haveGet = QGSysGetBool(m, getters, &on);
     QGProbe("sys orientation current=%d getter=%d", (int)on, (int)haveGet);
 
-    // iOS 13+ uses -setLockOverrideEnabled:forReason:; a bare BOOL setter is
-    // silently ignored. Try every candidate and VERIFY the getter changed —
-    // "fired" alone is not proof that anything happened.
-    NSArray *twoArg = @[@"setLockOverrideEnabled:forReason:",
-                        @"setOrientationLockEnabled:forReason:",
-                        @"setLockOverrideEnabled:forReason:animated:",
-                        @"setLockOverride:forReason:"];
-    NSArray *reasons = @[@"QuickGesture", @"ControlCenter", @"SBControlCenter"];
-    NSArray *oneArg = @[@"setLockOverrideEnabled:", @"setOrientationLockEnabled:",
-                        @"setLocked:", @"setLockOverride:"];
-    NSArray *noArg  = haveGet
-        ? (on ? @[@"toggleOrientationLock", @"toggleLockOverride", @"unlock"]
-              : @[@"toggleOrientationLock", @"toggleLockOverride", @"lock"])
-        : @[@"toggleOrientationLock", @"toggleLockOverride"];
-
-    for (NSString *n in twoArg) {
-        for (NSString *reason in reasons) {
-            if (!QGSysFire2(m, n, !on, reason, 1)) continue;
-            if (!haveGet) { QGProbe("sys orientation fired %s (no getter to verify)", n.UTF8String); return; }
-            BOOL after = on;
-            QGSysGetBool(m, getters, &after);
-            QGProbe("sys orientation %s reason=%s -> %d", n.UTF8String, reason.UTF8String, (int)after);
-            if (after != on) return;
-        }
+    NSArray *noArg = on ? @[@"unlock", @"toggleOrientationLock"]
+                        : @[@"lock", @"toggleOrientationLock"];
+    for (NSString *n in noArg) {
+        if (!QGSysInvoke(m, n, @[])) continue;
+        BOOL after = on;
+        BOOL haveAfter = QGSysGetBool(m, getters, &after);
+        QGProbe("sys orientation %s -> %d have=%d", n.UTF8String, (int)after, (int)haveAfter);
+        if (!haveGet || !haveAfter || after != on) return;
     }
-    for (NSString *n in oneArg) {
-        if (!QGSysFire(m, @[n], !on)) continue;
-        if (!haveGet) { QGProbe("sys orientation fired %s (no getter to verify)", n.UTF8String); return; }
+    // -lock: takes the orientation to lock to (q encoding).
+    id o = QGSysInvoke(m, @"userLockOrientation", @[]);
+    long long orient = [o respondsToSelector:@selector(longLongValue)] ? [o longLongValue] : 1;
+    if (!orient) orient = 1;
+    if (!on && QGSysTry(m, @[@"lock:"], @[@(orient)], "orientation")) {
         BOOL after = on;
         QGSysGetBool(m, getters, &after);
-        QGProbe("sys orientation %s -> %d", n.UTF8String, (int)after);
-        if (after != on) return;
+        QGProbe("sys orientation lock: verify -> %d", (int)after);
+        if (after != on || !haveGet) return;
     }
-    if (QGSysFire(m, noArg, 0)) return;
+    // Legacy override-reason path, kept last and only accepted if the real
+    // getter flips (v0.3.42 accepted a mere "fired" here -> no visible effect).
+    for (NSString *reason in @[@"QuickGesture", @"ControlCenter"]) {
+        NSArray *args = @[@(!on), reason, @(orient)];
+        if (!QGSysTry(m, @[@"enableLockOverrideForReason:forceOrientation:",
+                           @"enableLockOverrideForReason:suggestOrientation:",
+                           @"setLockOverrideEnabled:forReason:"], args, "orientation")) continue;
+        BOOL after = on;
+        QGSysGetBool(m, getters, &after);
+        if (after != on || !haveGet) return;
+    }
     QGProbe("sys orientation ALL PATHS FAILED");
+    QGSysDumpAll(m, "SBOrientationLockManager", 40);
     QGSysDumpClasses("OrientationLock");
 }
 
 + (void)qg_sysLockScreen {
     id m = QGSysInstance("SBLockScreenManager");
     QGSysDump(m, "SBLockScreenManager");
-    if (QGSysFire(m, @[@"lockScreenFromSource:", @"lockScreenFromSource:options:", @"lockScreen", @"lock"], 1)) return;
+    // v0.3.43: the dump shows iOS 17 uses -lockUIFromSource:withOptions:, not
+    // -lockScreenFromSource:. NSInvocation adapts int/id/block parameters.
+    if (m) {
+        BOOL locked = NO;
+        QGSysGetBool(m, @[@"isUILocked", @"isLockScreenActive"], &locked);
+        NSArray *names = @[@"lockUIFromSource:withOptions:",
+                           @"lockUIFromSource:withOptions:completion:",
+                           @"_lockUI", @"remoteLock:",
+                           @"lockScreenFromSource:", @"lockScreenFromSource:options:",
+                           @"lockScreen", @"lock"];
+        if (QGSysTry(m, names, @[@1, [NSNull null], [NSNull null]], "lockScreen")) {
+            BOOL after = locked;
+            QGSysGetBool(m, @[@"isUILocked", @"isLockScreenActive"], &after);
+            QGProbe("sys lockScreen verify locked=%d -> %d", (int)locked, (int)after);
+            return;
+        }
+    }
+    // Fall back to the backlight controller so the display actually sleeps.
+    for (NSString *cn in @[@"SBBacklightController", @"SBSleepController", @"SBIdleTimerService"]) {
+        id b = QGSysInstance(cn.UTF8String);
+        if (!b) continue;
+        QGSysDump(b, cn.UTF8String);
+        if (QGSysTry(b, @[@"setBacklightFactor:source:", @"setScreenAsleep:",
+                          @"setBacklightFactor:", @"turnOffScreen", @"sleep"],
+                     @[@0, @1, [NSNull null]], "lockScreen")) return;
+    }
     QGProbe("sys lockScreen ALL PATHS FAILED");
+    QGSysDumpAll(m, "SBLockScreenManager", 60);
+    QGSysDumpClasses("Backlight");
 }
 + (void)qg_sysControlCenter {
     id m = QGSysInstance("SBControlCenterController");
@@ -1178,18 +1285,56 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     QGProbe("sys controlCenter ALL PATHS FAILED");
 }
 + (void)qg_sysNotificationCenter {
-    id m = QGSysInstance("SBNotificationCenterController");
-    QGSysDump(m, "SBNotificationCenterController");
-    if (QGSysFire(m, @[@"presentAnimated:", @"presentNotificationCenter", @"showNotificationCenter"], 1)) return;
+    // v0.3.43: SBNotificationCenterController is gone on iOS 17 — the
+    // notification center is the cover sheet. Probe several owners/selectors
+    // and dump the exact class list if none work, so one more log closes it.
+    NSArray *classNames = @[@"SBCoverSheetPresentationManager", @"SBCoverSheetController",
+                            @"SBCoverSheetViewController", @"SBNotificationCenterController",
+                            @"SBMainWorkspace"];
+    NSArray *names = @[@"presentCoverSheetAnimated:withCompletion:",
+                       @"setCoverSheetPresented:animated:withCompletion:",
+                       @"presentCoverSheetAnimated:", @"presentCoverSheet", @"showCoverSheet",
+                       @"presentNotificationCenter", @"showNotificationCenter",
+                       @"showNotificationCenterAnimated:", @"setPresented:animated:",
+                       @"presentAnimated:"];
+    NSArray *args = @[@1, @1, [NSNull null], [NSNull null]];
+    for (NSString *cn in classNames) {
+        id m = QGSysInstance(cn.UTF8String);
+        if (!m) continue;
+        QGSysDump(m, cn.UTF8String);
+        if (QGSysTry(m, names, args, "notificationCenter")) return;
+    }
     QGProbe("sys notificationCenter ALL PATHS FAILED");
+    QGSysDumpClasses("CoverSheet");
+    QGSysDumpClasses("Notification");
+    id p = QGSysInstance("SBCoverSheetPresentationManager");
+    if (p) QGSysDumpAll(p, "SBCoverSheetPresentationManager", 80);
 }
 + (void)qg_sysAppSwitcher {
-    for (NSString *cn in @[@"SBMainWorkspace", @"SBAppSwitcherController", @"SBFluidSwitcherGestureManager"]) {
+    // v0.3.43: SBMainWorkspace has no show* selector. Try the switcher view
+    // controllers directly, then dump their full method lists for the log.
+    NSArray *classNames = @[@"SBMainSwitcherViewController", @"SBAppSwitcherController",
+                            @"SBFluidSwitcherViewController", @"SBMainWorkspace",
+                            @"SBMainSwitcherWindow", @"SBAppSwitcherModel",
+                            @"SBFluidSwitcherGestureManager"];
+    NSArray *names = @[@"showAppSwitcher", @"presentAppSwitcher", @"showSwitcher",
+                       @"showAppSwitcherAnimated:", @"presentAppSwitcherAnimated:",
+                       @"showSwitcherAnimated:", @"setShowingSwitcher:animated:",
+                       @"toggleAppSwitcher", @"activateAppSwitcher", @"show",
+                       @"presentAnimated:", @"showAnimated:"];
+    NSArray *args = @[@1, @1, [NSNull null], [NSNull null]];
+    for (NSString *cn in classNames) {
         id m = QGSysInstance(cn.UTF8String);
+        if (!m) continue;
         QGSysDump(m, cn.UTF8String);
-        if (QGSysFire(m, @[@"showAppSwitcher", @"presentAppSwitcher", @"showSwitcher"], 1)) return;
+        if (QGSysTry(m, names, args, "appSwitcher")) return;
     }
     QGProbe("sys appSwitcher ALL PATHS FAILED");
+    QGSysDumpClasses("Switcher");
+    for (NSString *cn in @[@"SBMainSwitcherViewController", @"SBAppSwitcherController"]) {
+        id mm = QGSysInstance(cn.UTF8String);
+        if (mm) QGSysDumpAll(mm, cn.UTF8String, 70);
+    }
 }
 + (void)qg_sysFlashlight {
     dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
@@ -1223,53 +1368,70 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
             av = ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedAVSystemController));
     } @catch (__unused NSException *e) {}
     QGSysDump(av, "AVSystemController");
-    if (!av) { QGProbe("sys mute: AVSystemController missing"); QGSysDumpClasses("AVSystem"); return; }
-    SEL read = sel_registerName("attributeForKey:");
-    SEL get  = sel_registerName("getAttribute:forKey:error:");
-    SEL set  = sel_registerName("setAttribute:forKey:error:");
-    QGProbe("sys mute api attr=%d get=%d set=%d", (int)[av respondsToSelector:read],
-            (int)[av respondsToSelector:get], (int)[av respondsToSelector:set]);
-    if (![av respondsToSelector:set]) { QGProbe("sys mute: no setAttribute"); QGSysDumpClasses("Ringer"); return; }
-
-    for (NSString *key in @[@"RingerMute", @"ringerMute", @"RingerMuted"]) {
-        id cur = nil;
-        @try {
-            if ([av respondsToSelector:read])
-                cur = ((id (*)(id, SEL, id))objc_msgSend)(av, read, key);
-            if (!cur && [av respondsToSelector:get])
-                ((BOOL (*)(id, SEL, id *, id, NSError **))objc_msgSend)(av, get, &cur, key, NULL);
-            if (!cur) cur = [av valueForKey:key];
-        } @catch (NSException *e) { QGProbe("sys mute read threw %s", e.name.UTF8String ?: "?"); }
-        BOOL muted = ([cur respondsToSelector:@selector(boolValue)] ? [cur boolValue] : (cur != nil));
-        QGProbe("sys mute key=%s cur=%s muted=%d", key.UTF8String,
-                [[cur description] UTF8String] ?: "nil", (int)muted);
-        BOOL next = !muted;
-        BOOL ok = NO;
-        @try {
-            ok = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(av, set, @(next), key, NULL);
-        } @catch (NSException *e) { QGProbe("sys mute set threw %s", e.name.UTF8String ?: "?"); }
-        QGProbe("sys mute set key=%s -> %d ok=%d", key.UTF8String, (int)next, (int)ok);
-        // verify by reading back; only then is this key a real mute attribute
-        id after = nil;
-        @try {
-            if ([av respondsToSelector:read])
-                after = ((id (*)(id, SEL, id))objc_msgSend)(av, read, key);
-            if (!after && [av respondsToSelector:get])
-                ((BOOL (*)(id, SEL, id *, id, NSError **))objc_msgSend)(av, get, &after, key, NULL);
-        } @catch (__unused NSException *e) {}
-        if (ok && (!after || ([after respondsToSelector:@selector(boolValue)] && [after boolValue] == next))) {
-            QGProbe("sys mute success -> %d", (int)next);
-            return;
+    // v0.3.43: -setAttribute:forKey:error: exists but returned NO with a NULL
+    // error pointer; pass a real NSError** so the log shows the reason, and
+    // try both NSNumber and NSString attribute values. KVC access to
+    // "RingerMute" only raises NSUnknownKeyException — dropped entirely.
+    if (av) {
+        SEL read = sel_registerName("attributeForKey:");
+        SEL set  = sel_registerName("setAttribute:forKey:error:");
+        QGProbe("sys mute api attr=%d set=%d", (int)[av respondsToSelector:read],
+                (int)[av respondsToSelector:set]);
+        if ([av respondsToSelector:set]) {
+            for (NSString *key in @[@"RingerMute", @"ringerMute", @"RingerMuted"]) {
+                id cur = nil;
+                @try {
+                    if ([av respondsToSelector:read])
+                        cur = ((id (*)(id, SEL, id))objc_msgSend)(av, read, key);
+                } @catch (NSException *e) { QGProbe("sys mute read threw %s", e.name.UTF8String ?: "?"); }
+                BOOL muted = ([cur respondsToSelector:@selector(boolValue)] ? [cur boolValue] : (cur != nil));
+                BOOL next = !muted;
+                QGProbe("sys mute key=%s cur=%s muted=%d", key.UTF8String,
+                        [[cur description] UTF8String] ?: "nil", (int)muted);
+                for (id val in @[@(next), (next ? @"1" : @"0")]) {
+                    NSError *__autoreleasing err = nil;
+                    BOOL ok = NO;
+                    @try {
+                        ok = ((BOOL (*)(id, SEL, id, id, NSError **))objc_msgSend)(av, set, val, key, &err);
+                    } @catch (NSException *e) { QGProbe("sys mute set threw %s", e.name.UTF8String ?: "?"); }
+                    QGProbe("sys mute set key=%s val=%s ok=%d err=%s", key.UTF8String,
+                            [[val description] UTF8String] ?: "?", (int)ok,
+                            err ? [err.localizedDescription UTF8String] : "nil");
+                    if (!ok) continue;
+                    id after = nil;
+                    @try {
+                        if ([av respondsToSelector:read])
+                            after = ((id (*)(id, SEL, id))objc_msgSend)(av, read, key);
+                    } @catch (__unused NSException *e) {}
+                    if (!after || ([after respondsToSelector:@selector(boolValue)] && [after boolValue] == next)) {
+                        QGProbe("sys mute success -> %d", (int)next);
+                        return;
+                    }
+                }
+            }
+            if (QGSysTry(av, @[@"toggleActiveCategoryMuted", @"toggleMute", @"toggleRingerMute"],
+                         @[], "mute")) return;
         }
     }
-    // Fallback: SpringBoard-side mute toggles, if Celestial is unavailable.
-    for (NSString *cn in @[@"SBVolumeController", @"SBMediaController", @"SBRingerController"]) {
+    // SpringBoard-side ringer control (class scan showed SBRingerControl).
+    for (NSString *cn in @[@"SBRingerControl", @"SBVolumeController", @"SBMediaController",
+                            @"SBRingerHardwareButton", @"SBRingerController"]) {
         id m = QGSysInstance(cn.UTF8String);
         if (!m) continue;
         QGSysDump(m, cn.UTF8String);
-        if (QGSysFire(m, @[@"toggleMute", @"toggleRingerMute", @"setRingerMuted:", @"toggleSilentMode"], 1)) return;
+        BOOL st = NO;
+        BOOL have = QGSysGetBool(m, @[@"isMuted", @"isRingerMuted", @"ringerMute",
+                                     @"silentMode", @"isRingerMuteEnabled"], &st);
+        BOOL want = have ? !st : YES;
+        if (QGSysTry(m, @[@"toggleMute", @"toggleRingerMute", @"toggleSilentMode",
+                          @"toggleRingerSwitch", @"setRingerMuted:", @"setMuted:",
+                          @"setSilentMode:", @"setRingerSwitchEnabled:"],
+                     @[@(want), @1, [NSNull null]], "mute")) return;
     }
     QGProbe("sys mute ALL PATHS FAILED");
+    if (av) QGSysDumpAll(av, "AVSystemController", 70);
+    id rc = QGSysInstance("SBRingerControl");
+    if (rc) QGSysDumpAll(rc, "SBRingerControl", 70);
     QGSysDumpClasses("Ringer");
 }
 
@@ -1305,11 +1467,39 @@ static NSMutableDictionary<NSString *, UIImage *> *g_iconMemCache = nil;
     } @catch (__unused NSException *e) {}
     QGSysDump(rec, "RPScreenRecorder");
     BOOL isRec = NO;
-    if (QGSysGetBool(rec, @[@"isRecording", @"recording"], &isRec)) recording = isRec;
-    QGProbe("sys record replaykit=%s recording=%d", rec ? object_getClassName(rec) : "nil", (int)recording);
-    if (QGSysReplayKitToggle(rec, !recording)) return;
-    if (QGSysFire(rec, @[@"startRecording", @"stopRecording"], 0)) return;
+    BOOL have = QGSysGetBool(rec, @[@"systemRecording", @"isRecording", @"recording"], &isRec);
+    BOOL start = !isRec;
+    QGProbe("sys record replaykit=%s system=%d have=%d -> %s",
+            rec ? object_getClassName(rec) : "nil", (int)isRec, (int)have, start ? "start" : "stop");
+    // v0.3.43: -startRecordingWithHandler: is IN-APP recording and fails in
+    // SpringBoard ("无法开始录制"). The control center uses the *system*
+    // recording selectors, which the method dump confirmed are present.
+    // ARC copies these to the heap when stored in strong locals, so the async
+    // ReplayKit handlers stay alive after this method returns.
+    void (^startHandler)(NSError *) = ^(NSError *err) {
+        QGProbe("sys record system start err=%s", err ? [err.localizedDescription UTF8String] : "nil");
+    };
+    void (^stopHandler)(id, NSError *) = ^(id url, NSError *err) {
+        QGProbe("sys record system stop err=%s url=%s",
+                err ? [err.localizedDescription UTF8String] : "nil",
+                url ? [[url description] UTF8String] : "nil");
+    };
+    if (start) {
+        if (QGSysTry(rec, @[@"startSystemRecordingWithMicrophoneEnabled:handler:"],
+                     @[@0, startHandler], "record")) return;
+        if (QGSysTry(rec, @[@"startSystemRecordingWithHandler:", @"startRecordingWithHandler:"],
+                     @[startHandler], "record")) return;
+        if (QGSysTry(rec, @[@"setSystemRecording:", @"startSystemRecording"],
+                     @[@1], "record")) return;
+    } else {
+        if (QGSysTry(rec, @[@"stopSystemRecordingWithURLHandler:", @"stopSystemRecording:"],
+                     @[stopHandler], "record")) return;
+        if (QGSysTry(rec, @[@"setSystemRecording:", @"stopSystemRecording"],
+                     @[@0], "record")) return;
+    }
+    if (QGSysReplayKitToggle(rec, start)) return;
     QGProbe("sys record ALL PATHS FAILED");
+    QGSysDumpAll(rec, "RPScreenRecorder", 70);
 }
 
 // In-process direct call into ysxj (both tweaks live in SpringBoard; the
