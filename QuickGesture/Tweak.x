@@ -29,6 +29,7 @@
 @property (nonatomic, readonly, strong) id icon;      // SBIcon (iOS 17)
 @property (nonatomic, readonly, strong) id iconController;
 - (BOOL)qg_iconEditing;
+- (BOOL)qg_iconConfigured;
 - (void)qg_iconPan:(UIPanGestureRecognizer *)gr;
 - (void)qg_fireIconSwipe;
 @end

@@ -30,7 +30,28 @@ jobs:
 
       - name: Build package
         run: |
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide THEOS_PLATFORM_DEB_COMPRESSION_TYPE=gzip QG_DEBUG=1
+
+      - name: Repack deb (perms + postinst)
+        run: |
+          DEB=$(ls -t packages/com.quickgesture.tweak_*_iphoneos-arm64e.deb | head -1)
+          echo "REPACK: $DEB"
+          W=/tmp/qgrepack
+          rm -rf "$W"
+          mkdir -p "$W/ctrl" "$W/data"
+          cd "$W"
+          ar -x "$GITHUB_WORKSPACE/$DEB"
+          mv debian-binary "$W/"
+          mv control.tar.gz "$W/ctrl.tgz"
+          mv data.tar.gz "$W/data.tgz"
+          cd "$W/ctrl" && tar -xzf "$W/ctrl.tgz" && chmod -R a+rX . && cp "$GITHUB_WORKSPACE/postinst" ./postinst && chmod 755 ./postinst && tar -czf "$W/ctrl.tgz" *
+          cd "$W/data" && tar -xzf "$W/data.tgz" && chmod -R a+rX . && tar -czf "$W/data.tgz" *
+          cd "$W"
+          mv "$W/ctrl.tgz" "$W/control.tar.gz"
+          mv "$W/data.tgz" "$W/data.tar.gz"
+          ar -r fixed.deb debian-binary control.tar.gz data.tar.gz
+          cp fixed.deb "$GITHUB_WORKSPACE/$DEB"
+          echo "REPACK_DONE"
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
