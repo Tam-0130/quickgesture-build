@@ -131,7 +131,8 @@ static inline void QGUdpLog(const char *msg) {
 
 #pragma mark - System action catalog (v0.3.41, mirrors QGCompat.h)
 
-static NSDictionary *QGSystemActionInfo(NSString *value) {
+// value -> @[display name, SF Symbol] (the prefs-side catalog uses dictionaries)
+static NSArray *QGSystemActionTuple(NSString *value) {
     static NSDictionary *map;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -150,11 +151,11 @@ static NSDictionary *QGSystemActionInfo(NSString *value) {
     return map[value];
 }
 static NSString *QGSystemActionName(NSString *value) {
-    NSArray *a = QGSystemActionInfo(value);
+    NSArray *a = QGSystemActionTuple(value);
     return a.count ? a[0] : nil;
 }
 static NSString *QGSystemActionSymbol(NSString *value) {
-    NSArray *a = QGSystemActionInfo(value);
+    NSArray *a = QGSystemActionTuple(value);
     return a.count > 1 ? a[1] : nil;
 }
 
